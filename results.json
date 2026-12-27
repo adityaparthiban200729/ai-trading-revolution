@@ -1,0 +1,321 @@
+{
+  "version": "v2 (evolution overfitting fixes; see README)",
+  "v2_fixes_declared_before_run": [
+    "Biweekly rebalance + top-k buffer/no-trade band + 60% turnover cap per rebalance",
+    "Fitness on trailing 36 months as 3 sub-periods: 0.5*mean + 0.5*worst, DD penalty x1.5, turnover penalty x1.0",
+    "Champion promotion hysteresis: challenger must beat incumbent by +0.20 fitness; default genome starts as incumbent",
+    "Regularised genome: depth<=3, lr<=0.05, reg_lambda/min_child_weight options, top_k>=4",
+    "Slower evolution: mutation 0.15 adjacent-step, 3 elites, champion persistence",
+    "Same OOS period, data, costs and baselines as v1; NOT tuned on OOS"
+  ],
+  "v1_comparison_same_oos": {
+    "self_evolving_agent_v1": {
+      "total_return_pct": -16.7,
+      "sharpe": -0.256,
+      "sortino": -0.358,
+      "max_drawdown_pct": -26.39,
+      "win_rate_pct": 52.0,
+      "avg_weekly_turnover_pct": 103.0,
+      "final_equity": 83299.03,
+      "champion_promotions": "6 of 6 generations"
+    },
+    "default_xgboost_no_evolution": {
+      "total_return_pct": 5.87,
+      "sharpe": 0.832
+    },
+    "buy_and_hold_equal_weight": {
+      "total_return_pct": 3.87,
+      "sharpe": 0.264
+    },
+    "momentum_top5": {
+      "total_return_pct": -13.95,
+      "sharpe": -0.382
+    }
+  },
+  "data_source": "yfinance (cached real NSE data)",
+  "stocks": [
+    "ASIANPAINT.NS",
+    "AXISBANK.NS",
+    "BHARTIARTL.NS",
+    "HDFCBANK.NS",
+    "HINDUNILVR.NS",
+    "ICICIBANK.NS",
+    "INFY.NS",
+    "ITC.NS",
+    "KOTAKBANK.NS",
+    "LT.NS",
+    "MARUTI.NS",
+    "NESTLEIND.NS",
+    "ONGC.NS",
+    "RELIANCE.NS",
+    "SBIN.NS",
+    "SUNPHARMA.NS",
+    "TCS.NS",
+    "TITAN.NS",
+    "ULTRACEMCO.NS",
+    "WIPRO.NS"
+  ],
+  "data_period": [
+    "2019-01-01",
+    "2026-12-24"
+  ],
+  "oos_paper_trading_period": [
+    "2025-07-01",
+    "2026-12-24"
+  ],
+  "starting_capital_inr": 100000.0,
+  "transaction_cost_bps_per_side": 15.0,
+  "self_evolving_agent": {
+    "total_return_pct": -10.51,
+    "sharpe": -0.307,
+    "sortino": -0.555,
+    "max_drawdown_pct": -25.06,
+    "win_rate_pct": 46.7,
+    "avg_weekly_turnover_pct": 33.5,
+    "final_equity": 89491.34
+  },
+  "default_xgboost_no_evolution": {
+    "total_return_pct": 5.87,
+    "sharpe": 0.832,
+    "sortino": 1.67,
+    "max_drawdown_pct": -18.08,
+    "win_rate_pct": 50.0,
+    "avg_weekly_turnover_pct": 121.9,
+    "final_equity": 105868.66
+  },
+  "buy_and_hold_equal_weight": {
+    "total_return_pct": 3.87,
+    "sharpe": 0.264,
+    "sortino": 0.471,
+    "max_drawdown_pct": -14.96,
+    "win_rate_pct": 54.1,
+    "avg_weekly_turnover_pct": 0.0,
+    "final_equity": 103865.61
+  },
+  "momentum_top5": {
+    "total_return_pct": -13.95,
+    "sharpe": -0.382,
+    "sortino": -0.584,
+    "max_drawdown_pct": -25.2,
+    "win_rate_pct": 40.5,
+    "avg_weekly_turnover_pct": 50.5,
+    "final_equity": 86054.03
+  },
+  "agent_memory_summary": {
+    "decisions_logged": 780,
+    "direction_accuracy_all_pct": 49.6,
+    "direction_accuracy_selected_pct": 50.3,
+    "avg_actual_return_selected_pct": 0.137
+  },
+  "risk_gate_vetoes": [
+    "2025-12-30 00:00:00: ITC.NS stop-loss hit (-14.5% in a week), excluded next cycle",
+    "2026-04-17 00:00:00: INFY.NS stop-loss hit (-12.4% in a week), excluded next cycle"
+  ],
+  "champion_history": [
+    {
+      "generation": 1,
+      "trade_start": "2025-07-01",
+      "trade_end": "2025-09-30",
+      "eval_window": [
+        "2022-06-30",
+        "2025-06-30"
+      ],
+      "promoted_new_champion": true,
+      "best_fitness": 0.6324,
+      "champion_fitness": 0.2343,
+      "promotion_margin": 0.2,
+      "champion_genome": {
+        "n_estimators": 200,
+        "max_depth": 3,
+        "learning_rate": 0.03,
+        "subsample": 0.8,
+        "colsample_bytree": 0.6,
+        "reg_lambda": 20.0,
+        "min_child_weight": 10.0,
+        "feature_set": "core",
+        "top_k": 8,
+        "min_edge": 0.0
+      },
+      "oos_quarter_metrics": {
+        "total_return_pct": -1.55,
+        "sharpe": -0.323,
+        "sortino": -0.734,
+        "max_drawdown_pct": -4.67,
+        "win_rate_pct": 38.5,
+        "avg_weekly_turnover_pct": 33.1,
+        "final_equity": 98454.64
+      }
+    },
+    {
+      "generation": 2,
+      "trade_start": "2025-10-01",
+      "trade_end": "2025-12-31",
+      "eval_window": [
+        "2022-09-30",
+        "2025-09-30"
+      ],
+      "promoted_new_champion": false,
+      "best_fitness": 0.3719,
+      "champion_fitness": 0.286,
+      "promotion_margin": 0.2,
+      "champion_genome": {
+        "n_estimators": 200,
+        "max_depth": 3,
+        "learning_rate": 0.03,
+        "subsample": 0.8,
+        "colsample_bytree": 0.6,
+        "reg_lambda": 20.0,
+        "min_child_weight": 10.0,
+        "feature_set": "core",
+        "top_k": 8,
+        "min_edge": 0.0
+      },
+      "oos_quarter_metrics": {
+        "total_return_pct": 5.26,
+        "sharpe": 3.789,
+        "sortino": 12.882,
+        "max_drawdown_pct": -1.07,
+        "win_rate_pct": 69.2,
+        "avg_weekly_turnover_pct": 32.7,
+        "final_equity": 103628.62
+      }
+    },
+    {
+      "generation": 3,
+      "trade_start": "2026-01-01",
+      "trade_end": "2026-03-31",
+      "eval_window": [
+        "2022-12-31",
+        "2025-12-31"
+      ],
+      "promoted_new_champion": true,
+      "best_fitness": 1.0702,
+      "champion_fitness": 0.6469,
+      "promotion_margin": 0.2,
+      "champion_genome": {
+        "n_estimators": 500,
+        "max_depth": 2,
+        "learning_rate": 0.03,
+        "subsample": 0.6,
+        "colsample_bytree": 0.6,
+        "reg_lambda": 20.0,
+        "min_child_weight": 10.0,
+        "feature_set": "trend",
+        "top_k": 4,
+        "min_edge": 0.0
+      },
+      "oos_quarter_metrics": {
+        "total_return_pct": -17.59,
+        "sharpe": -5.596,
+        "sortino": -9.642,
+        "max_drawdown_pct": -19.12,
+        "win_rate_pct": 25.0,
+        "avg_weekly_turnover_pct": 33.3,
+        "final_equity": 85399.65
+      }
+    },
+    {
+      "generation": 4,
+      "trade_start": "2026-04-01",
+      "trade_end": "2026-06-30",
+      "eval_window": [
+        "2023-03-31",
+        "2026-03-31"
+      ],
+      "promoted_new_champion": true,
+      "best_fitness": 0.2866,
+      "champion_fitness": 0.0312,
+      "promotion_margin": 0.2,
+      "champion_genome": {
+        "n_estimators": 200,
+        "max_depth": 2,
+        "learning_rate": 0.03,
+        "subsample": 0.6,
+        "colsample_bytree": 0.6,
+        "reg_lambda": 20.0,
+        "min_child_weight": 10.0,
+        "feature_set": "core",
+        "top_k": 8,
+        "min_edge": 0.0
+      },
+      "oos_quarter_metrics": {
+        "total_return_pct": -0.09,
+        "sharpe": 0.213,
+        "sortino": 0.556,
+        "max_drawdown_pct": -7.45,
+        "win_rate_pct": 58.3,
+        "avg_weekly_turnover_pct": 32.9,
+        "final_equity": 85318.94
+      }
+    },
+    {
+      "generation": 5,
+      "trade_start": "2026-07-01",
+      "trade_end": "2026-09-30",
+      "eval_window": [
+        "2023-06-30",
+        "2026-06-30"
+      ],
+      "promoted_new_champion": false,
+      "best_fitness": -0.0469,
+      "champion_fitness": -0.0469,
+      "promotion_margin": 0.2,
+      "champion_genome": {
+        "n_estimators": 200,
+        "max_depth": 2,
+        "learning_rate": 0.03,
+        "subsample": 0.6,
+        "colsample_bytree": 0.6,
+        "reg_lambda": 20.0,
+        "min_child_weight": 10.0,
+        "feature_set": "core",
+        "top_k": 8,
+        "min_edge": 0.0
+      },
+      "oos_quarter_metrics": {
+        "total_return_pct": -8.86,
+        "sharpe": -3.026,
+        "sortino": -4.904,
+        "max_drawdown_pct": -11.15,
+        "win_rate_pct": 30.8,
+        "avg_weekly_turnover_pct": 35.4,
+        "final_equity": 77760.44
+      }
+    },
+    {
+      "generation": 6,
+      "trade_start": "2026-10-01",
+      "trade_end": "2026-12-24",
+      "eval_window": [
+        "2023-09-30",
+        "2026-09-30"
+      ],
+      "promoted_new_champion": true,
+      "best_fitness": -0.4871,
+      "champion_fitness": -0.7401,
+      "promotion_margin": 0.2,
+      "champion_genome": {
+        "n_estimators": 200,
+        "max_depth": 2,
+        "learning_rate": 0.01,
+        "subsample": 0.6,
+        "colsample_bytree": 0.8,
+        "reg_lambda": 20.0,
+        "min_child_weight": 5.0,
+        "feature_set": "core",
+        "top_k": 8,
+        "min_edge": 0.0
+      },
+      "oos_quarter_metrics": {
+        "total_return_pct": 15.09,
+        "sharpe": 3.922,
+        "sortino": 18.99,
+        "max_drawdown_pct": -1.28,
+        "win_rate_pct": 58.3,
+        "avg_weekly_turnover_pct": 33.3,
+        "final_equity": 89491.34
+      }
+    }
+  ],
+  "honest_note": "Paper trading on historical data. Past performance does not predict future returns. Not financial advice."
+}
