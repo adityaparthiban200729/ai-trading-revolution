@@ -1,0 +1,451 @@
+{
+  "protocol": "Nested walk-forward: 4 inner 12m folds 2021-07..2025-06, all design choices selected pre-OOS; final OOS 2025-07-01..2026-12-24 evaluated once, never used for tuning.",
+  "folds": [
+    [
+      "2021-07-01",
+      "2022-06-30"
+    ],
+    [
+      "2022-07-01",
+      "2023-06-30"
+    ],
+    [
+      "2023-07-01",
+      "2024-06-30"
+    ],
+    [
+      "2024-07-01",
+      "2025-06-30"
+    ]
+  ],
+  "stage_a_model_configs": [
+    {
+      "config": "xgb_raw_all (v2-style)",
+      "genome_overrides": {
+        "model_mix": "xgb",
+        "feature_set": "all",
+        "target": "target"
+      },
+      "robust_fitness": -0.1928,
+      "mean_sharpe": 0.825,
+      "mean_return_pct": 7.22,
+      "worst_maxdd_pct": -15.54,
+      "mean_turnover_pct": 29.1,
+      "fold_returns_pct": [
+        8.09,
+        11.72,
+        14.82,
+        -5.75
+      ],
+      "fold_sharpes": [
+        0.771,
+        1.353,
+        1.412,
+        -0.237
+      ]
+    },
+    {
+      "config": "xgb_rank_v3",
+      "genome_overrides": {
+        "model_mix": "xgb",
+        "feature_set": "v3",
+        "target": "target_rank"
+      },
+      "robust_fitness": 0.709,
+      "mean_sharpe": 1.475,
+      "mean_return_pct": 16.41,
+      "worst_maxdd_pct": -11.23,
+      "mean_turnover_pct": 29.7,
+      "fold_returns_pct": [
+        12.5,
+        23.29,
+        23.1,
+        6.75
+      ],
+      "fold_sharpes": [
+        1.207,
+        2.113,
+        1.754,
+        0.827
+      ]
+    },
+    {
+      "config": "et_rank_v3",
+      "genome_overrides": {
+        "model_mix": "et",
+        "feature_set": "v3",
+        "target": "target_rank"
+      },
+      "robust_fitness": 0.8626,
+      "mean_sharpe": 1.52,
+      "mean_return_pct": 16.54,
+      "worst_maxdd_pct": -10.83,
+      "mean_turnover_pct": 30.3,
+      "fold_returns_pct": [
+        19.81,
+        16.56,
+        19.5,
+        10.29
+      ],
+      "fold_sharpes": [
+        1.672,
+        1.568,
+        1.731,
+        1.109
+      ]
+    },
+    {
+      "config": "ridge_rank_v3",
+      "genome_overrides": {
+        "model_mix": "ridge",
+        "feature_set": "v3",
+        "target": "target_rank"
+      },
+      "robust_fitness": 0.3677,
+      "mean_sharpe": 1.227,
+      "mean_return_pct": 11.94,
+      "worst_maxdd_pct": -15.59,
+      "mean_turnover_pct": 30.1,
+      "fold_returns_pct": [
+        3.86,
+        20.4,
+        19.38,
+        4.14
+      ],
+      "fold_sharpes": [
+        0.513,
+        2.033,
+        1.734,
+        0.629
+      ]
+    },
+    {
+      "config": "xgb+et_rank_v3",
+      "genome_overrides": {
+        "model_mix": "xgb_et",
+        "feature_set": "v3",
+        "target": "target_rank"
+      },
+      "robust_fitness": 0.5137,
+      "mean_sharpe": 1.539,
+      "mean_return_pct": 16.1,
+      "worst_maxdd_pct": -14.82,
+      "mean_turnover_pct": 30.0,
+      "fold_returns_pct": [
+        16.94,
+        22.24,
+        23.02,
+        2.2
+      ],
+      "fold_sharpes": [
+        1.455,
+        2.088,
+        2.144,
+        0.469
+      ]
+    },
+    {
+      "config": "ens3_rank_v3",
+      "genome_overrides": {
+        "model_mix": "ens3",
+        "feature_set": "v3",
+        "target": "target_rank"
+      },
+      "robust_fitness": 0.8486,
+      "mean_sharpe": 1.825,
+      "mean_return_pct": 20.43,
+      "worst_maxdd_pct": -11.56,
+      "mean_turnover_pct": 30.0,
+      "fold_returns_pct": [
+        18.77,
+        29.48,
+        27.49,
+        5.99
+      ],
+      "fold_sharpes": [
+        1.59,
+        2.771,
+        2.162,
+        0.779
+      ]
+    },
+    {
+      "config": "ens3_rank_v3core",
+      "genome_overrides": {
+        "model_mix": "ens3",
+        "feature_set": "v3core",
+        "target": "target_rank"
+      },
+      "robust_fitness": 0.84,
+      "mean_sharpe": 1.638,
+      "mean_return_pct": 17.88,
+      "worst_maxdd_pct": -11.74,
+      "mean_turnover_pct": 29.7,
+      "fold_returns_pct": [
+        16.89,
+        23.63,
+        22.4,
+        8.61
+      ],
+      "fold_sharpes": [
+        1.475,
+        2.132,
+        2.008,
+        0.937
+      ]
+    }
+  ],
+  "stage_a_winner": "et_rank_v3",
+  "stage_b_top10": [
+    {
+      "top_k": 8,
+      "rebalance_every": 2,
+      "weighting": "invvol",
+      "regime": "none",
+      "robust_fitness": 1.2367,
+      "mean_sharpe": 1.843,
+      "mean_return_pct": 22.95,
+      "worst_maxdd_pct": -11.2,
+      "mean_turnover_pct": 30.9,
+      "fold_returns_pct": [
+        22.86,
+        28.65,
+        23.07,
+        17.21
+      ],
+      "fold_sharpes": [
+        1.721,
+        2.163,
+        1.96,
+        1.527
+      ]
+    },
+    {
+      "top_k": 8,
+      "rebalance_every": 2,
+      "weighting": "invvol",
+      "regime": "half",
+      "robust_fitness": 1.2181,
+      "mean_sharpe": 1.807,
+      "mean_return_pct": 19.52,
+      "worst_maxdd_pct": -8.17,
+      "mean_turnover_pct": 29.5,
+      "fold_returns_pct": [
+        22.47,
+        19.21,
+        23.07,
+        13.35
+      ],
+      "fold_sharpes": [
+        2.011,
+        1.813,
+        1.96,
+        1.443
+      ]
+    },
+    {
+      "top_k": 4,
+      "rebalance_every": 2,
+      "weighting": "invvol",
+      "regime": "none",
+      "robust_fitness": 1.1845,
+      "mean_sharpe": 1.855,
+      "mean_return_pct": 22.34,
+      "worst_maxdd_pct": -9.52,
+      "mean_turnover_pct": 30.6,
+      "fold_returns_pct": [
+        25.69,
+        27.29,
+        21.41,
+        14.98
+      ],
+      "fold_sharpes": [
+        1.835,
+        2.097,
+        2.101,
+        1.385
+      ]
+    },
+    {
+      "top_k": 8,
+      "rebalance_every": 2,
+      "weighting": "invvol",
+      "regime": "cash",
+      "robust_fitness": 1.0913,
+      "mean_sharpe": 1.643,
+      "mean_return_pct": 16.76,
+      "worst_maxdd_pct": -8.05,
+      "mean_turnover_pct": 27.5,
+      "fold_returns_pct": [
+        20.18,
+        12.98,
+        23.07,
+        10.82
+      ],
+      "fold_sharpes": [
+        1.94,
+        1.39,
+        1.96,
+        1.284
+      ]
+    },
+    {
+      "top_k": 4,
+      "rebalance_every": 2,
+      "weighting": "invvol",
+      "regime": "half",
+      "robust_fitness": 1.0897,
+      "mean_sharpe": 1.764,
+      "mean_return_pct": 18.86,
+      "worst_maxdd_pct": -9.6,
+      "mean_turnover_pct": 30.1,
+      "fold_returns_pct": [
+        23.24,
+        19.29,
+        21.41,
+        11.49
+      ],
+      "fold_sharpes": [
+        1.962,
+        1.711,
+        2.101,
+        1.281
+      ]
+    },
+    {
+      "top_k": 8,
+      "rebalance_every": 4,
+      "weighting": "invvol",
+      "regime": "half",
+      "robust_fitness": 1.0399,
+      "mean_sharpe": 1.679,
+      "mean_return_pct": 20.3,
+      "worst_maxdd_pct": -13.28,
+      "mean_turnover_pct": 15.8,
+      "fold_returns_pct": [
+        20.5,
+        17.92,
+        32.98,
+        9.8
+      ],
+      "fold_sharpes": [
+        1.651,
+        1.569,
+        2.443,
+        1.051
+      ]
+    },
+    {
+      "top_k": 4,
+      "rebalance_every": 2,
+      "weighting": "equal",
+      "regime": "none",
+      "robust_fitness": 0.9778,
+      "mean_sharpe": 1.671,
+      "mean_return_pct": 21.73,
+      "worst_maxdd_pct": -14.61,
+      "mean_turnover_pct": 30.8,
+      "fold_returns_pct": [
+        17.63,
+        30.75,
+        23.61,
+        14.95
+      ],
+      "fold_sharpes": [
+        1.273,
+        2.162,
+        1.97,
+        1.28
+      ]
+    },
+    {
+      "top_k": 6,
+      "rebalance_every": 2,
+      "weighting": "invvol",
+      "regime": "none",
+      "robust_fitness": 0.9639,
+      "mean_sharpe": 1.754,
+      "mean_return_pct": 22.19,
+      "worst_maxdd_pct": -11.48,
+      "mean_turnover_pct": 30.8,
+      "fold_returns_pct": [
+        24.46,
+        29.5,
+        22.78,
+        12.03
+      ],
+      "fold_sharpes": [
+        1.724,
+        2.145,
+        2.05,
+        1.097
+      ]
+    },
+    {
+      "top_k": 4,
+      "rebalance_every": 2,
+      "weighting": "invvol",
+      "regime": "cash",
+      "robust_fitness": 0.9623,
+      "mean_sharpe": 1.636,
+      "mean_return_pct": 17.06,
+      "worst_maxdd_pct": -9.21,
+      "mean_turnover_pct": 26.8,
+      "fold_returns_pct": [
+        21.71,
+        15.67,
+        21.41,
+        9.45
+      ],
+      "fold_sharpes": [
+        1.937,
+        1.463,
+        2.101,
+        1.042
+      ]
+    },
+    {
+      "top_k": 4,
+      "rebalance_every": 2,
+      "weighting": "equal",
+      "regime": "half",
+      "robust_fitness": 0.9382,
+      "mean_sharpe": 1.673,
+      "mean_return_pct": 19.06,
+      "worst_maxdd_pct": -11.08,
+      "mean_turnover_pct": 30.5,
+      "fold_returns_pct": [
+        19.65,
+        22.53,
+        23.61,
+        10.45
+      ],
+      "fold_sharpes": [
+        1.591,
+        2.031,
+        1.97,
+        1.098
+      ]
+    }
+  ],
+  "stage_b_configs_tried": 48,
+  "total_configs_tried": 55,
+  "chosen_genome": {
+    "n_estimators": 150,
+    "max_depth": 3,
+    "learning_rate": 0.03,
+    "subsample": 0.8,
+    "colsample_bytree": 0.8,
+    "reg_lambda": 5.0,
+    "min_child_weight": 5.0,
+    "top_k": 8,
+    "min_edge": 0.0,
+    "rebalance_every": 2,
+    "weighting": "invvol",
+    "regime": "none",
+    "model_mix": "et",
+    "feature_set": "v3",
+    "target": "target_rank"
+  },
+  "multiple_testing_caveat": "55 configs compared on the same folds; winner's validation fitness is upward-biased. OOS result + deflated Sharpe are the honest check."
+}

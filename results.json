@@ -1,36 +1,34 @@
 {
-  "version": "v2 (evolution overfitting fixes; see README)",
-  "v2_fixes_declared_before_run": [
-    "Biweekly rebalance + top-k buffer/no-trade band + 60% turnover cap per rebalance",
-    "Fitness on trailing 36 months as 3 sub-periods: 0.5*mean + 0.5*worst, DD penalty x1.5, turnover penalty x1.0",
-    "Champion promotion hysteresis: challenger must beat incumbent by +0.20 fitness; default genome starts as incumbent",
-    "Regularised genome: depth<=3, lr<=0.05, reg_lambda/min_child_weight options, top_k>=4",
-    "Slower evolution: mutation 0.15 adjacent-step, 3 elites, champion persistence",
-    "Same OOS period, data, costs and baselines as v1; NOT tuned on OOS"
+  "version": "v3 (ensemble + rank target + pre-OOS-validated design)",
+  "design_protocol": "Nested walk-forward: 4 inner 12m folds 2021-07..2025-06, all design choices selected pre-OOS; final OOS 2025-07-01..2026-12-24 evaluated once, never used for tuning.",
+  "v3_declared_design": [
+    "Ensemble members XGBoost + ExtraTrees + Ridge, rank-averaged",
+    "Cross-sectional rank target + rank features, sector-relative and market-regime features, 120d momentum, 52w-high distance",
+    "Inverse-vol or equal sizing, top-k buffer band, turnover cap, biweekly/monthly rebalance, index<200DMA regime filter",
+    "ALL choices selected on pre-2025-07-01 validation folds (validation.json); OOS evaluated once, never tuned on",
+    "Evolution: v2 robust fitness + hysteresis, champion starts as validated default; risk gate hard/non-evolvable"
   ],
-  "v1_comparison_same_oos": {
-    "self_evolving_agent_v1": {
-      "total_return_pct": -16.7,
-      "sharpe": -0.256,
-      "sortino": -0.358,
-      "max_drawdown_pct": -26.39,
-      "win_rate_pct": 52.0,
-      "avg_weekly_turnover_pct": 103.0,
-      "final_equity": 83299.03,
-      "champion_promotions": "6 of 6 generations"
+  "validation_summary": {
+    "stage_a_winner": "et_rank_v3",
+    "chosen_genome": {
+      "n_estimators": 150,
+      "max_depth": 3,
+      "learning_rate": 0.03,
+      "subsample": 0.8,
+      "colsample_bytree": 0.8,
+      "reg_lambda": 5.0,
+      "min_child_weight": 5.0,
+      "top_k": 8,
+      "min_edge": 0.0,
+      "rebalance_every": 2,
+      "weighting": "invvol",
+      "regime": "none",
+      "model_mix": "et",
+      "feature_set": "v3",
+      "target": "target_rank"
     },
-    "default_xgboost_no_evolution": {
-      "total_return_pct": 5.87,
-      "sharpe": 0.832
-    },
-    "buy_and_hold_equal_weight": {
-      "total_return_pct": 3.87,
-      "sharpe": 0.264
-    },
-    "momentum_top5": {
-      "total_return_pct": -13.95,
-      "sharpe": -0.382
-    }
+    "total_configs_tried": 55,
+    "multiple_testing_caveat": "55 configs compared on the same folds; winner's validation fitness is upward-biased. OOS result + deflated Sharpe are the honest check."
   },
   "data_source": "yfinance (cached real NSE data)",
   "stocks": [
@@ -65,23 +63,23 @@
   ],
   "starting_capital_inr": 100000.0,
   "transaction_cost_bps_per_side": 15.0,
-  "self_evolving_agent": {
-    "total_return_pct": -10.51,
-    "sharpe": -0.307,
-    "sortino": -0.555,
-    "max_drawdown_pct": -25.06,
+  "self_evolving_agent_v3": {
+    "total_return_pct": 2.58,
+    "sharpe": 0.417,
+    "sortino": 0.743,
+    "max_drawdown_pct": -9.96,
     "win_rate_pct": 46.7,
-    "avg_weekly_turnover_pct": 33.5,
-    "final_equity": 89491.34
+    "avg_weekly_turnover_pct": 21.8,
+    "final_equity": 102582.84
   },
-  "default_xgboost_no_evolution": {
-    "total_return_pct": 5.87,
-    "sharpe": 0.832,
-    "sortino": 1.67,
-    "max_drawdown_pct": -18.08,
-    "win_rate_pct": 50.0,
-    "avg_weekly_turnover_pct": 121.9,
-    "final_equity": 105868.66
+  "default_ensemble_v3_no_evolution": {
+    "total_return_pct": -8.46,
+    "sharpe": -0.198,
+    "sortino": -0.34,
+    "max_drawdown_pct": -18.5,
+    "win_rate_pct": 48.6,
+    "avg_weekly_turnover_pct": 30.4,
+    "final_equity": 91542.31
   },
   "buy_and_hold_equal_weight": {
     "total_return_pct": 3.87,
@@ -101,15 +99,72 @@
     "avg_weekly_turnover_pct": 50.5,
     "final_equity": 86054.03
   },
+  "recorded_history_same_oos": {
+    "self_evolving_v1": {
+      "total_return_pct": -16.7,
+      "sharpe": -0.256,
+      "sortino": -0.358,
+      "max_drawdown_pct": -26.39,
+      "win_rate_pct": 52.0,
+      "avg_weekly_turnover_pct": 103.0,
+      "final_equity": 83299.03
+    },
+    "self_evolving_v2": {
+      "total_return_pct": -10.51,
+      "sharpe": -0.307,
+      "sortino": -0.555,
+      "max_drawdown_pct": -25.06,
+      "win_rate_pct": 46.7,
+      "avg_weekly_turnover_pct": 33.5,
+      "final_equity": 89491.34
+    },
+    "default_xgboost_v2_no_evolution": {
+      "total_return_pct": 5.87,
+      "sharpe": 0.832,
+      "sortino": 1.67,
+      "max_drawdown_pct": -18.08,
+      "win_rate_pct": 50.0,
+      "avg_weekly_turnover_pct": 121.9,
+      "final_equity": 105868.66
+    }
+  },
+  "sharpe_significance": {
+    "v3_evolved": {
+      "psr_vs_zero": 0.6928,
+      "deflated_sharpe_prob": 0.0213,
+      "dsr_benchmark_sharpe_annualised": 2.093,
+      "n_trials_assumed": 91,
+      "return_skew": 0.509,
+      "return_kurtosis": 4.016
+    },
+    "v3_default_ensemble": {
+      "psr_vs_zero": 0.408,
+      "deflated_sharpe_prob": 0.0034,
+      "dsr_benchmark_sharpe_annualised": 2.108,
+      "n_trials_assumed": 91,
+      "return_skew": 0.53,
+      "return_kurtosis": 5.306
+    },
+    "buy_and_hold": {
+      "psr_vs_zero": 0.6248,
+      "deflated_sharpe_prob": 0.6248,
+      "dsr_benchmark_sharpe_annualised": 0.0,
+      "n_trials_assumed": 1,
+      "return_skew": 1.004,
+      "return_kurtosis": 6.814
+    },
+    "note": "PSR = P(true Sharpe > 0). Deflated Sharpe penalises selection over ~91 tried configs; below 0.95 is not statistically convincing."
+  },
   "agent_memory_summary": {
-    "decisions_logged": 780,
-    "direction_accuracy_all_pct": 49.6,
-    "direction_accuracy_selected_pct": 50.3,
-    "avg_actual_return_selected_pct": 0.137
+    "decisions_logged": 540,
+    "direction_accuracy_all_pct": 56.3,
+    "direction_accuracy_selected_pct": 59.8,
+    "avg_actual_return_selected_pct": 0.519
   },
   "risk_gate_vetoes": [
-    "2025-12-30 00:00:00: ITC.NS stop-loss hit (-14.5% in a week), excluded next cycle",
-    "2026-04-17 00:00:00: INFY.NS stop-loss hit (-12.4% in a week), excluded next cycle"
+    "2026-04-17 00:00:00: INFY.NS stop-loss hit (-12.4% in a week), excluded next cycle",
+    "2026-06-02 00:00:00: WIPRO.NS stop-loss hit (-13.4% in a week), excluded next cycle",
+    "2026-06-02 00:00:00: TCS.NS stop-loss hit (-12.1% in a week), excluded next cycle"
   ],
   "champion_history": [
     {
@@ -120,30 +175,35 @@
         "2022-06-30",
         "2025-06-30"
       ],
-      "promoted_new_champion": true,
-      "best_fitness": 0.6324,
-      "champion_fitness": 0.2343,
+      "promoted_new_champion": false,
+      "best_fitness": 1.4431,
+      "champion_fitness": 1.4431,
       "promotion_margin": 0.2,
       "champion_genome": {
-        "n_estimators": 200,
+        "n_estimators": 150,
         "max_depth": 3,
         "learning_rate": 0.03,
         "subsample": 0.8,
-        "colsample_bytree": 0.6,
-        "reg_lambda": 20.0,
-        "min_child_weight": 10.0,
-        "feature_set": "core",
+        "colsample_bytree": 0.8,
+        "reg_lambda": 5.0,
+        "min_child_weight": 5.0,
         "top_k": 8,
-        "min_edge": 0.0
+        "min_edge": 0.0,
+        "rebalance_every": 2,
+        "weighting": "invvol",
+        "regime": "none",
+        "model_mix": "et",
+        "feature_set": "v3",
+        "target": "target_rank"
       },
       "oos_quarter_metrics": {
-        "total_return_pct": -1.55,
-        "sharpe": -0.323,
-        "sortino": -0.734,
-        "max_drawdown_pct": -4.67,
-        "win_rate_pct": 38.5,
-        "avg_weekly_turnover_pct": 33.1,
-        "final_equity": 98454.64
+        "total_return_pct": -4.74,
+        "sharpe": -1.67,
+        "sortino": -3.023,
+        "max_drawdown_pct": -6.66,
+        "win_rate_pct": 46.2,
+        "avg_weekly_turnover_pct": 35.4,
+        "final_equity": 95261.67
       }
     },
     {
@@ -154,30 +214,35 @@
         "2022-09-30",
         "2025-09-30"
       ],
-      "promoted_new_champion": false,
-      "best_fitness": 0.3719,
-      "champion_fitness": 0.286,
+      "promoted_new_champion": true,
+      "best_fitness": 0.7622,
+      "champion_fitness": 0.1795,
       "promotion_margin": 0.2,
       "champion_genome": {
-        "n_estimators": 200,
+        "model_mix": "et_ridge",
+        "feature_set": "all",
+        "n_estimators": 100,
         "max_depth": 3,
-        "learning_rate": 0.03,
+        "learning_rate": 0.01,
         "subsample": 0.8,
-        "colsample_bytree": 0.6,
-        "reg_lambda": 20.0,
+        "colsample_bytree": 0.8,
+        "reg_lambda": 5.0,
         "min_child_weight": 10.0,
-        "feature_set": "core",
-        "top_k": 8,
-        "min_edge": 0.0
+        "top_k": 4,
+        "min_edge": 0.0,
+        "rebalance_every": 2,
+        "weighting": "invvol",
+        "regime": "none",
+        "target": "target_rank"
       },
       "oos_quarter_metrics": {
-        "total_return_pct": 5.26,
-        "sharpe": 3.789,
-        "sortino": 12.882,
-        "max_drawdown_pct": -1.07,
-        "win_rate_pct": 69.2,
-        "avg_weekly_turnover_pct": 32.7,
-        "final_equity": 103628.62
+        "total_return_pct": 7.77,
+        "sharpe": 3.966,
+        "sortino": 22.845,
+        "max_drawdown_pct": -1.23,
+        "win_rate_pct": 46.2,
+        "avg_weekly_turnover_pct": 34.0,
+        "final_equity": 102660.63
       }
     },
     {
@@ -189,29 +254,34 @@
         "2025-12-31"
       ],
       "promoted_new_champion": true,
-      "best_fitness": 1.0702,
-      "champion_fitness": 0.6469,
+      "best_fitness": 1.0509,
+      "champion_fitness": -0.0797,
       "promotion_margin": 0.2,
       "champion_genome": {
-        "n_estimators": 500,
-        "max_depth": 2,
-        "learning_rate": 0.03,
+        "model_mix": "xgb",
+        "feature_set": "v3core",
+        "n_estimators": 100,
+        "max_depth": 3,
+        "learning_rate": 0.05,
         "subsample": 0.6,
-        "colsample_bytree": 0.6,
-        "reg_lambda": 20.0,
+        "colsample_bytree": 0.8,
+        "reg_lambda": 5.0,
         "min_child_weight": 10.0,
-        "feature_set": "trend",
         "top_k": 4,
-        "min_edge": 0.0
+        "min_edge": 0.0,
+        "rebalance_every": 4,
+        "weighting": "invvol",
+        "regime": "half",
+        "target": "target_rank"
       },
       "oos_quarter_metrics": {
-        "total_return_pct": -17.59,
-        "sharpe": -5.596,
-        "sortino": -9.642,
-        "max_drawdown_pct": -19.12,
-        "win_rate_pct": 25.0,
-        "avg_weekly_turnover_pct": 33.3,
-        "final_equity": 85399.65
+        "total_return_pct": -9.33,
+        "sharpe": -4.831,
+        "sortino": -7.884,
+        "max_drawdown_pct": -9.81,
+        "win_rate_pct": 33.3,
+        "avg_weekly_turnover_pct": 18.0,
+        "final_equity": 93080.59
       }
     },
     {
@@ -223,29 +293,34 @@
         "2026-03-31"
       ],
       "promoted_new_champion": true,
-      "best_fitness": 0.2866,
-      "champion_fitness": 0.0312,
+      "best_fitness": 0.5275,
+      "champion_fitness": 0.177,
       "promotion_margin": 0.2,
       "champion_genome": {
-        "n_estimators": 200,
-        "max_depth": 2,
+        "model_mix": "xgb",
+        "feature_set": "v3core",
+        "n_estimators": 100,
+        "max_depth": 3,
         "learning_rate": 0.03,
-        "subsample": 0.6,
+        "subsample": 0.8,
         "colsample_bytree": 0.6,
-        "reg_lambda": 20.0,
+        "reg_lambda": 10.0,
         "min_child_weight": 10.0,
-        "feature_set": "core",
-        "top_k": 8,
-        "min_edge": 0.0
+        "top_k": 5,
+        "min_edge": 0.0,
+        "rebalance_every": 4,
+        "weighting": "invvol",
+        "regime": "half",
+        "target": "target_rank"
       },
       "oos_quarter_metrics": {
-        "total_return_pct": -0.09,
-        "sharpe": 0.213,
-        "sortino": 0.556,
-        "max_drawdown_pct": -7.45,
-        "win_rate_pct": 58.3,
-        "avg_weekly_turnover_pct": 32.9,
-        "final_equity": 85318.94
+        "total_return_pct": 2.2,
+        "sharpe": 1.188,
+        "sortino": 1.726,
+        "max_drawdown_pct": -2.63,
+        "win_rate_pct": 50.0,
+        "avg_weekly_turnover_pct": 14.2,
+        "final_equity": 95125.48
       }
     },
     {
@@ -257,29 +332,34 @@
         "2026-06-30"
       ],
       "promoted_new_champion": false,
-      "best_fitness": -0.0469,
-      "champion_fitness": -0.0469,
+      "best_fitness": -0.3212,
+      "champion_fitness": -0.4489,
       "promotion_margin": 0.2,
       "champion_genome": {
-        "n_estimators": 200,
-        "max_depth": 2,
+        "model_mix": "xgb",
+        "feature_set": "v3core",
+        "n_estimators": 100,
+        "max_depth": 3,
         "learning_rate": 0.03,
-        "subsample": 0.6,
+        "subsample": 0.8,
         "colsample_bytree": 0.6,
-        "reg_lambda": 20.0,
+        "reg_lambda": 10.0,
         "min_child_weight": 10.0,
-        "feature_set": "core",
-        "top_k": 8,
-        "min_edge": 0.0
+        "top_k": 5,
+        "min_edge": 0.0,
+        "rebalance_every": 4,
+        "weighting": "invvol",
+        "regime": "half",
+        "target": "target_rank"
       },
       "oos_quarter_metrics": {
-        "total_return_pct": -8.86,
-        "sharpe": -3.026,
-        "sortino": -4.904,
-        "max_drawdown_pct": -11.15,
-        "win_rate_pct": 30.8,
-        "avg_weekly_turnover_pct": 35.4,
-        "final_equity": 77760.44
+        "total_return_pct": -2.29,
+        "sharpe": -1.583,
+        "sortino": -2.917,
+        "max_drawdown_pct": -3.5,
+        "win_rate_pct": 38.5,
+        "avg_weekly_turnover_pct": 13.6,
+        "final_equity": 92949.52
       }
     },
     {
@@ -291,29 +371,34 @@
         "2026-09-30"
       ],
       "promoted_new_champion": true,
-      "best_fitness": -0.4871,
-      "champion_fitness": -0.7401,
+      "best_fitness": -0.4817,
+      "champion_fitness": -0.754,
       "promotion_margin": 0.2,
       "champion_genome": {
-        "n_estimators": 200,
+        "model_mix": "xgb",
+        "feature_set": "v3core",
+        "n_estimators": 100,
         "max_depth": 2,
-        "learning_rate": 0.01,
-        "subsample": 0.6,
-        "colsample_bytree": 0.8,
-        "reg_lambda": 20.0,
-        "min_child_weight": 5.0,
-        "feature_set": "core",
-        "top_k": 8,
-        "min_edge": 0.0
+        "learning_rate": 0.05,
+        "subsample": 0.8,
+        "colsample_bytree": 0.6,
+        "reg_lambda": 10.0,
+        "min_child_weight": 10.0,
+        "top_k": 5,
+        "min_edge": 0.0,
+        "rebalance_every": 4,
+        "weighting": "invvol",
+        "regime": "half",
+        "target": "target_rank"
       },
       "oos_quarter_metrics": {
-        "total_return_pct": 15.09,
-        "sharpe": 3.922,
-        "sortino": 18.99,
-        "max_drawdown_pct": -1.28,
-        "win_rate_pct": 58.3,
-        "avg_weekly_turnover_pct": 33.3,
-        "final_equity": 89491.34
+        "total_return_pct": 10.36,
+        "sharpe": 4.072,
+        "sortino": 18.176,
+        "max_drawdown_pct": -1.02,
+        "win_rate_pct": 66.7,
+        "avg_weekly_turnover_pct": 14.2,
+        "final_equity": 102582.84
       }
     }
   ],

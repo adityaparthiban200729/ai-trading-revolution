@@ -1,11 +1,22 @@
-"""Walk-forward backtest / paper trading engine.
+"""Walk-forward backtest / paper trading engine (v3).
 
-Rules that keep it honest:
-- Rebalance every 5 trading days (weekly).
+Honesty rules (unchanged since v1):
 - At rebalance date t, the model trains ONLY on samples whose 5-day
   target window finished on/before t (sample date <= t-5). No lookahead.
-- Transaction costs (default 15 bps per side) charged on every trade.
-- Proposed weights pass through the deterministic RiskGate (veto power).
+- Transaction costs (15 bps per side) charged on every trade.
+- Proposed weights pass through the deterministic RiskGate (veto power);
+  the gate's hard limits are not evolvable.
+
+v3 portfolio layer (all options validated pre-OOS, see validation.py):
+- Inverse-volatility position sizing (volatility-targeted) or equal.
+- Top-k with buffer/no-trade band + turnover cap (from v2).
+- Biweekly or monthly rebalance.
+- Market-regime filter: if NIFTY is below its 200-day MA, scale
+  exposure to half or hold cash (`regime` gene). This is a *strategy*
+  choice validated pre-OOS, separate from the hard risk gate.
+- Prediction cache: identical (model genes, train date, predict date)
+  predictions are computed once and reused across validation configs
+  and evolution generations. Pure speed; results identical.
 """
 from __future__ import annotations
 
@@ -19,114 +30,163 @@ from paper_trade import PaperTrader
 from risk import RiskGate
 
 COST_BPS = 15.0
+V2_TURNOVER = {"rebalance_every": 2, "buffer": 3, "turnover_cap": 0.60}
+
+_MODEL_GENES = ("model_mix", "feature_set", "target", "n_estimators",
+                "max_depth", "learning_rate", "subsample",
+                "colsample_bytree", "reg_lambda", "min_child_weight")
+
+_ctx_cache: dict = {}
+
+
+def _context(feat: pd.DataFrame) -> dict:
+    """Precomputed date index / per-date slices (speed only)."""
+    key = (id(feat), len(feat))
+    if key not in _ctx_cache:
+        dates = np.sort(feat["date"].unique())
+        by_date = {pd.Timestamp(d): g for d, g in feat.groupby("date")}
+        _ctx_cache.clear()
+        _ctx_cache[key] = {
+            "dates": dates,
+            "by_date": by_date,
+            "pos": {pd.Timestamp(d): i for i, d in enumerate(dates)},
+        }
+    return _ctx_cache[key]
 
 
 def _rebalance_dates(feat: pd.DataFrame, start, end) -> list:
-    dates = np.sort(feat["date"].unique())
+    dates = _context(feat)["dates"]
     dates = [pd.Timestamp(d) for d in dates if start <= pd.Timestamp(d) <= end]
     return dates[::HORIZON]
 
 
-def _train_predict(feat, feature_cols, params, train_cutoff, predict_date,
-                   model=None):
-    """Train (or reuse) on samples fully realised by predict_date."""
-    if model is not None:
-        today = feat[feat["date"] == predict_date].dropna(subset=feature_cols)
-        if today.empty:
-            return None, None, model
-        return today, model.predict(today[feature_cols]), model
-    train_start = train_cutoff - pd.Timedelta(days=4 * 365)  # rolling 4y window
-    train = feat[(feat["date"] <= train_cutoff) & (feat["date"] >= train_start)]
-    train = train.dropna(subset=feature_cols + ["target"])
-    today = feat[feat["date"] == predict_date].dropna(subset=feature_cols)
-    if len(train) < 500 or today.empty:
-        return None, None, None
-    model, _ = make_model(params)
-    model.fit(train[feature_cols], train["target"])
-    preds = model.predict(today[feature_cols])
-    return today, preds, model
+def _model_key(genome: dict) -> tuple:
+    return tuple(genome.get(g) for g in _MODEL_GENES)
 
 
-# v2 turnover controls (declared fixes, see README): rebalance every
-# 2 weeks instead of weekly, buffer/no-trade band around top-k, and a
-# hard cap on turnover per rebalance. Defaults preserve v1 behaviour.
-V2_TURNOVER = {"rebalance_every": 2, "buffer": 3, "turnover_cap": 0.60}
+def _predict(feat, genome, feature_cols, train_date, predict_date,
+             cache: dict | None):
+    """Predictions for predict_date from a model trained at train_date.
+
+    Training samples: rolling 4y window ending at the cutoff whose
+    5-day target window finished by train_date. Returns (today, preds).
+    """
+    ctx = _context(feat)
+    today = ctx["by_date"].get(predict_date)
+    if today is None:
+        return None, None
+    today = today.dropna(subset=feature_cols)
+    if today.empty:
+        return None, None
+    cache_key = None
+    if cache is not None:
+        cache_key = (_model_key(genome), str(train_date.date()),
+                     str(predict_date.date()))
+        if cache_key in cache:
+            tickers, preds = cache[cache_key]
+            today = today.set_index("ticker").loc[tickers].reset_index()
+            return today, np.asarray(preds)
+    pos = ctx["pos"][train_date]
+    cutoff = pd.Timestamp(ctx["dates"][max(pos - HORIZON, 0)])
+    target_col = genome.get("target", "target")
+    train_start = cutoff - pd.Timedelta(days=4 * 365)
+    train = feat[(feat["date"] <= cutoff) & (feat["date"] >= train_start)]
+    train = train.dropna(subset=feature_cols + [target_col])
+    # Weekly-sampled training rows: the 5-day target windows of daily
+    # samples overlap almost completely, so daily rows add compute and
+    # label correlation, not information. One sample per week per stock.
+    sample_dates = np.sort(train["date"].unique())[::HORIZON]
+    train = train[train["date"].isin(sample_dates)]
+    if len(train) < 200:
+        return None, None
+    model, _ = make_model(genome)
+    model.fit(train[feature_cols], train[target_col])
+    preds = np.asarray(model.predict(today[feature_cols]), dtype=float)
+    if cache is not None:
+        cache[cache_key] = (list(today["ticker"]), preds.tolist())
+    return today, preds
+
+
+def _weights(chosen: list, vols: dict, weighting: str) -> dict:
+    if not chosen:
+        return {}
+    if weighting == "invvol":
+        raw = {t: 1.0 / max(vols.get(t, 0.30), 0.05) for t in chosen}
+        total = sum(raw.values())
+        return {t: w / total for t, w in raw.items()}
+    return {t: 1.0 / len(chosen) for t in chosen}
 
 
 def run_strategy(feat: pd.DataFrame, genome: dict, start, end,
-                 capital: float = 100_000.0, retrain_every: int = 1,
+                 capital: float = 100_000.0, retrain_every: int = 4,
                  memory=None, generation: int | None = None,
-                 rebalance_every: int = 1, buffer: int = 0,
-                 turnover_cap: float | None = None) -> dict:
-    """Trade one genome walk-forward over [start, end]. Returns results."""
+                 rebalance_every: int | None = None,
+                 buffer: int = 3,
+                 turnover_cap: float | None = 0.60,
+                 cache: dict | None = None) -> dict:
+    """Trade one genome walk-forward over [start, end]."""
     feature_cols = FEATURE_SETS[genome["feature_set"]]
+    rebalance_every = rebalance_every or int(genome.get("rebalance_every", 2))
+    weighting = genome.get("weighting", "equal")
+    regime = genome.get("regime", "none")
     trader = PaperTrader(capital=capital, cost_bps=COST_BPS)
     gate = RiskGate()
     gate.peak_equity = capital
+    ctx = _context(feat)
     dates = _rebalance_dates(feat, start, end)
     weekly_returns, turnovers, equity = [], [], [capital]
     equity_dates = [dates[0] - pd.Timedelta(days=1)] if dates else []
-    model = None
+    train_date = None
 
     for i, date in enumerate(dates):
+        today_all = ctx["by_date"][date]
+        realised = dict(zip(today_all["ticker"],
+                            today_all["fwd_ret"].fillna(0)))
         if i % rebalance_every != 0:
-            # Hold week: no trading, just mark to market. This halves
-            # churn vs v1 weekly rebalancing.
-            today = feat[feat["date"] == date]
-            realised = dict(zip(today["ticker"], today["fwd_ret"].fillna(0)))
-            weights = dict(trader.weights)
             turnovers.append(0.0)
             weekly_returns.append(trader.apply_returns(date, realised))
             equity.append(trader.equity)
             equity_dates.append(date)
             gate.check_stop_losses(
-                {t: realised.get(t, 0.0) for t in weights}, date)
+                {t: realised.get(t, 0.0) for t in trader.weights}, date)
             gate.update_equity(trader.equity, date)
             continue
-        # Training cutoff: target window (date-5 -> date) must be finished.
-        all_dates = np.sort(feat["date"].unique())
-        pos = int(np.searchsorted(all_dates, np.datetime64(date)))
-        cutoff = pd.Timestamp(all_dates[max(pos - HORIZON, 0)])
-        # Retrain on a rolling/expanding window every `retrain_every`
-        # cycles; between retrains the same model predicts new weeks.
-        # The model only ever saw data realised before its training date.
-        if model is None or i % retrain_every == 0:
-            today, preds, model = _train_predict(
-                feat, feature_cols, genome, cutoff, date)
-        else:
-            today, preds, model = _train_predict(
-                feat, feature_cols, genome, cutoff, date, model=model)
-        if today is None or len(today) == 0:
+
+        if train_date is None or i % retrain_every == 0:
+            train_date = date
+        today, preds = _predict(feat, genome, feature_cols, train_date,
+                                date, cache)
+        if today is None:
             continue
         today = today.assign(pred=preds)
-        # Only buy if predicted edge beats round-trip cost hurdle.
-        hurdle = genome.get("min_edge", 0.0)
+        # Hurdle: raw-return target -> min_edge; rank target -> 0.5+edge.
+        hurdle = (0.5 + genome.get("min_edge", 0.0)
+                  if genome.get("target") == "target_rank"
+                  else genome.get("min_edge", 0.0))
         top_k = int(genome["top_k"])
         ranked_all = today[today["pred"] > hurdle].sort_values(
             "pred", ascending=False)
-        ranked = ranked_all.head(top_k)
-        chosen = list(ranked["ticker"])
+        chosen = list(ranked_all.head(top_k)["ticker"])
         if buffer and trader.weights:
-            # No-trade band: keep a current holding whose rank is within
-            # top_k+buffer, replacing the weakest new entrant. Avoids
-            # selling a stock only to buy a near-identical signal.
             rank_of = {t: r for r, t in enumerate(ranked_all["ticker"])}
             for held in list(trader.weights):
-                if held in chosen or rank_of.get(held, 10**9) >= top_k + buffer:
+                if held in chosen or rank_of.get(held, 10 ** 9) >= top_k + buffer:
                     continue
                 entrants = [t for t in reversed(chosen)
                             if t not in trader.weights]
                 if entrants:
                     chosen[chosen.index(entrants[0])] = held
-        proposed = {}
-        if chosen:
-            w = 1.0 / len(chosen)
-            proposed = {t: w for t in chosen}
         vols = dict(zip(today["ticker"], today["vol_20"].fillna(0)))
+        proposed = _weights(chosen, vols, weighting)
+        # Market-regime filter (strategy choice, validated pre-OOS).
+        if regime != "none" and "idx_dist_ma200" in today_all:
+            idx_dist = today_all["idx_dist_ma200"].iloc[0]
+            if pd.notna(idx_dist) and idx_dist < 0:
+                scale = 0.5 if regime == "half" else 0.0
+                proposed = {t: w * scale for t, w in proposed.items()
+                            if w * scale > 1e-9}
         weights = gate.apply(proposed, vols, date)
         if turnover_cap is not None and trader.weights:
-            # Cap discretionary turnover; risk-gate forced exits (vetoed
-            # or halted holdings) always execute in full.
             current = dict(trader.weights)
             vetoed = {t for t in proposed if t not in weights}
             forced = {t for t in current if t in vetoed or gate.halted}
@@ -143,13 +203,9 @@ def run_strategy(feat: pd.DataFrame, genome: dict, start, end,
                     for t, d in deltas.items()}
                 weights = {t: w for t, w in weights.items() if w > 1e-6}
         prices = dict(zip(today["ticker"], today["close"]))
-        turnover = trader.rebalance(date, weights, prices)
-        turnovers.append(turnover)
-        # Realised next-5-day returns (what actually happened).
-        realised = dict(zip(today["ticker"], today["fwd_ret"].fillna(0)))
+        turnovers.append(trader.rebalance(date, weights, prices))
         pos_returns = {t: realised.get(t, 0.0) for t in weights}
-        port_ret = trader.apply_returns(date, realised)
-        weekly_returns.append(port_ret)
+        weekly_returns.append(trader.apply_returns(date, realised))
         equity.append(trader.equity)
         equity_dates.append(date)
         gate.check_stop_losses(pos_returns, date)
@@ -161,30 +217,33 @@ def run_strategy(feat: pd.DataFrame, genome: dict, start, end,
                     prediction=float(row["pred"]),
                     selected=row["ticker"] in weights,
                     weight=weights.get(row["ticker"], 0.0),
-                    actual_return=float(row["fwd_ret"]) if pd.notna(row["fwd_ret"]) else None,
-                    features={c: (None if pd.isna(row[c]) else round(float(row[c]), 4))
+                    actual_return=(float(row["fwd_ret"])
+                                   if pd.notna(row["fwd_ret"]) else None),
+                    features={c: (None if pd.isna(row[c])
+                                  else round(float(row[c]), 4))
                               for c in feature_cols},
                 )
     metrics = compute_metrics(equity, weekly_returns, turnovers)
-    return {"metrics": metrics, "equity": equity, "equity_dates": equity_dates,
+    return {"metrics": metrics, "equity": equity,
+            "equity_dates": equity_dates,
             "weekly_returns": weekly_returns, "ledger": trader.ledger,
             "veto_log": gate.veto_log, "turnovers": turnovers}
 
 
 def run_buy_and_hold(feat: pd.DataFrame, start, end,
                      capital: float = 100_000.0) -> dict:
-    """Equal-weight buy & hold of all stocks, bought once at start."""
     dates = _rebalance_dates(feat, start, end)
     if not dates:
-        return {"metrics": compute_metrics([capital], []), "equity": [capital],
-                "equity_dates": []}
-    first = feat[feat["date"] == dates[0]]
+        return {"metrics": compute_metrics([capital], []),
+                "equity": [capital], "equity_dates": []}
+    ctx = _context(feat)
+    first = ctx["by_date"][dates[0]]
     tickers = list(first["ticker"])
     w = 1.0 / len(tickers)
     equity, weekly, eq_dates = [capital], [], [dates[0] - pd.Timedelta(days=1)]
-    value = capital * (1 - COST_BPS / 10_000)  # one entry cost
+    value = capital * (1 - COST_BPS / 10_000)
     for date in dates:
-        today = feat[feat["date"] == date]
+        today = ctx["by_date"][date]
         rets = dict(zip(today["ticker"], today["fwd_ret"].fillna(0)))
         r = sum(w * rets.get(t, 0.0) for t in tickers)
         value *= (1 + r)
@@ -198,17 +257,18 @@ def run_buy_and_hold(feat: pd.DataFrame, start, end,
 
 def run_momentum(feat: pd.DataFrame, start, end, top_k: int = 5,
                  capital: float = 100_000.0) -> dict:
-    """Classic baseline: every week buy top-k by 60-day momentum."""
     trader = PaperTrader(capital=capital, cost_bps=COST_BPS)
     gate = RiskGate()
     gate.peak_equity = capital
+    ctx = _context(feat)
     dates = _rebalance_dates(feat, start, end)
     weekly, turnovers, equity = [], [], [capital]
     eq_dates = [dates[0] - pd.Timedelta(days=1)] if dates else []
     for date in dates:
-        today = feat[feat["date"] == date].dropna(subset=["ret_60"])
+        today = ctx["by_date"][date].dropna(subset=["ret_60"])
         ranked = today.nlargest(top_k, "ret_60")
-        proposed = {t: 1.0 / len(ranked) for t in ranked["ticker"]} if len(ranked) else {}
+        proposed = ({t: 1.0 / len(ranked) for t in ranked["ticker"]}
+                    if len(ranked) else {})
         vols = dict(zip(today["ticker"], today["vol_20"].fillna(0)))
         weights = gate.apply(proposed, vols, date)
         prices = dict(zip(today["ticker"], today["close"]))
