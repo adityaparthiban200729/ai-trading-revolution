@@ -1,4 +1,4 @@
-"""AI Autonomous Algorithmic Trading — self-evolving paper-trading v3.
+"""AI Autonomous Algorithmic Trading — self-evolving paper-trading v4 (mistake rectification).
 
 Run:  python main.py
 Flow:
@@ -31,7 +31,7 @@ from data import load_data
 from evolution import evolve_one_generation, random_genome
 from features import build_features
 from memory import AgentMemory
-from metrics import compute_metrics, sharpe_significance
+from metrics import bootstrap_ci, compute_metrics, sharpe_significance
 from validation import OOS_START, run_validation
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -53,6 +53,11 @@ HISTORY = {
                          "win_rate_pct": 46.7,
                          "avg_weekly_turnover_pct": 33.5,
                          "final_equity": 89491.34},
+    "self_evolving_v3": {"total_return_pct": 2.58, "sharpe": 0.417,
+                         "sortino": 0.743, "max_drawdown_pct": -9.96,
+                         "win_rate_pct": 46.7,
+                         "avg_weekly_turnover_pct": 21.8,
+                         "final_equity": 102582.84},
     "default_xgboost_v2_no_evolution": {
         "total_return_pct": 5.87, "sharpe": 0.832, "sortino": 1.67,
         "max_drawdown_pct": -18.08, "win_rate_pct": 50.0,
@@ -71,7 +76,7 @@ def quarter_starts(start: pd.Timestamp, n: int) -> list[pd.Timestamp]:
 def main():
     rng = random.Random(SEED)
     print("=" * 70)
-    print("AI AUTONOMOUS ALGO TRADING v3 — ENSEMBLE + SELF-EVOLUTION")
+    print("AI AUTONOMOUS ALGO TRADING v4 — MISTAKE RECTIFICATION")
     print("=" * 70)
     df, source = load_data()
     feat = build_features(df)
@@ -151,33 +156,47 @@ def main():
 
     # Multiple-testing count for deflated Sharpe: validation configs +
     # evolution variant evaluations (declared approximation).
-    n_trials = (validation["total_configs_tried"]
+    # Cumulative multiple testing: v3 tried 55 validation + 36 evolution;
+    # v4 adds its validation configs + evolution evaluations.
+    n_trials = (55 + 36 + validation["total_configs_tried"]
                 + POPULATION_SIZE * GENERATIONS)
     significance = {
-        "v3_evolved": sharpe_significance(weekly_returns, n_trials),
-        "v3_default_ensemble": sharpe_significance(
+        "v4_evolved": sharpe_significance(weekly_returns, n_trials),
+        "v4_default_no_evolution": sharpe_significance(
             default_res["weekly_returns"], n_trials),
         "buy_and_hold": sharpe_significance(
             buyhold_res["weekly_returns"], 1),
+        "bootstrap_v4_evolved": bootstrap_ci(weekly_returns),
+        "bootstrap_buy_and_hold": bootstrap_ci(buyhold_res["weekly_returns"]),
         "note": ("PSR = P(true Sharpe > 0). Deflated Sharpe penalises "
-                 f"selection over ~{n_trials} tried configs; below 0.95 "
-                 "is not statistically convincing."),
+                 f"selection over ~{n_trials} cumulative tried configs; "
+                 "below 0.95 is not statistically convincing. Bootstrap "
+                 "= block (4w) 95% CI."),
     }
 
     results = {
-        "version": "v3 (ensemble + rank target + pre-OOS-validated design)",
+        "version": "v4 (mistake rectification, pre-OOS-validated)",
         "design_protocol": validation["protocol"],
-        "v3_declared_design": [
-            "Ensemble members XGBoost + ExtraTrees + Ridge, rank-averaged",
-            "Cross-sectional rank target + rank features, sector-relative "
-            "and market-regime features, 120d momentum, 52w-high distance",
-            "Inverse-vol or equal sizing, top-k buffer band, turnover cap, "
-            "biweekly/monthly rebalance, index<200DMA regime filter",
-            "ALL choices selected on pre-2025-07-01 validation folds "
-            "(validation.json); OOS evaluated once, never tuned on",
-            "Evolution: v2 robust fitness + hysteresis, champion starts "
-            "as validated default; risk gate hard/non-evolvable",
-        ],
+        "v4_mistake_rectification": {
+            "1_overfitting": "purged+embargoed training (+5d), simpler "
+                "genome, stronger ET/Ridge/XGB regularisation options, "
+                "fitness penalises fold variance, promotion margin "
+                "0.20->0.30, mutation 0.15->0.10",
+            "2_weak_prediction": "meta-labelling secondary logistic "
+                "filter (calibrated P(beat median)), abstention when "
+                "too few names clear hurdle, min_edge hurdle",
+            "3_trails_buyhold": "benchmark-aware fitness (excess vs "
+                "buy&hold) + core-satellite equal-weight core option",
+            "4_costs": "swap margin (entrant must beat held), hard "
+                "turnover-cap gene, monthly rebalance option",
+            "5_regime_blindness": "continuous exposure scaling vs "
+                "200DMA (not just binary half/cash), validated pre-OOS",
+            "6_no_sentiment": validation["sentiment_note"],
+            "7_statistical_weakness": "PSR + deflated Sharpe with "
+                "cumulative trial count + block-bootstrap CIs",
+            "fixes_accepted_by_validation":
+                validation["fixes_accepted_by_validation"],
+        },
         "validation_summary": {
             "stage_a_winner": validation["stage_a_winner"],
             "chosen_genome": chosen,
@@ -190,8 +209,8 @@ def main():
                                      str(test_end.date())],
         "starting_capital_inr": CAPITAL,
         "transaction_cost_bps_per_side": COST_BPS,
-        "self_evolving_agent_v3": evolved_metrics,
-        "default_ensemble_v3_no_evolution": default_res["metrics"],
+        "self_evolving_agent_v4": evolved_metrics,
+        "default_v4_no_evolution": default_res["metrics"],
         "buy_and_hold_equal_weight": buyhold_res["metrics"],
         "momentum_top5": momentum_res["metrics"],
         "recorded_history_same_oos": HISTORY,
@@ -213,15 +232,15 @@ def main():
     memory.save(HERE)
 
     fig, ax = plt.subplots(figsize=(11, 5.5))
-    ax.plot(equity_dates, equity[1:], label="Self-evolving v3", linewidth=2)
+    ax.plot(equity_dates, equity[1:], label="Self-evolving v4", linewidth=2)
     ax.plot(default_res["equity_dates"][1:], default_res["equity"][1:],
-            label="v3 validated default (no evolution)")
+            label="v4 validated default (no evolution)")
     ax.plot(buyhold_res["equity_dates"][1:], buyhold_res["equity"][1:],
             label="Buy & hold (equal weight)")
     ax.plot(momentum_res["equity_dates"][1:], momentum_res["equity"][1:],
             label="Momentum top-5")
     ax.axhline(CAPITAL, color="grey", linestyle="--", linewidth=1)
-    ax.set_title("v3 paper-trading equity (Rs 1,00,000 virtual, costs in)")
+    ax.set_title("v4 paper-trading equity (Rs 1,00,000 virtual, costs in)")
     ax.set_ylabel("Equity (INR)")
     ax.legend(); ax.grid(alpha=0.3); fig.tight_layout()
     fig.savefig(os.path.join(HERE, "equity_curve.png"), dpi=150)
@@ -235,17 +254,18 @@ def main():
     ax.plot(grouped.mean().index, grouped.mean().values, marker="s",
             label="Mean fitness")
     ax.set_xlabel("Generation (quarter)")
-    ax.set_ylabel("Robust fitness (36m, 3 sub-periods, costs in)")
-    ax.set_title("Self-evolution v3 fitness per generation")
+    ax.set_ylabel("Robust fitness v4 (benchmark-aware, variance-penalised)")
+    ax.set_title("Self-evolution v4 fitness per generation")
     ax.legend(); ax.grid(alpha=0.3); fig.tight_layout()
     fig.savefig(os.path.join(HERE, "evolution_fitness.png"), dpi=150)
     plt.close(fig)
 
     print("\n" + "=" * 70)
-    print(f"RESULTS v3 (OOS {test_start.date()} -> {test_end.date()})")
+    print(f"RESULTS v4 (OOS {test_start.date()} -> {test_end.date()})")
     print("=" * 70)
-    rows = [("Self-evolving v3", evolved_metrics),
-            ("v3 validated default", default_res["metrics"]),
+    rows = [("Self-evolving v4", evolved_metrics),
+            ("v4 validated default", default_res["metrics"]),
+            ("Self-evolving v3 (recorded)", HISTORY["self_evolving_v3"]),
             ("Self-evolving v2 (recorded)", HISTORY["self_evolving_v2"]),
             ("Default XGBoost v2 (recorded)",
              HISTORY["default_xgboost_v2_no_evolution"]),

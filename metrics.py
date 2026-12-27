@@ -114,3 +114,30 @@ def compute_metrics(equity: list, weekly_returns: list,
             float(np.mean(turnovers) * 100), 1) if turnovers else 0.0,
         "final_equity": round(float(eq[-1]), 2),
     }
+
+
+def bootstrap_ci(weekly_returns, n_boot: int = 2000, block: int = 4,
+                 seed: int = 42) -> dict:
+    """Block-bootstrap 95% CI for annualised Sharpe and total return."""
+    rets = np.asarray(weekly_returns, dtype=float)
+    n = len(rets)
+    if n < 20:
+        return {"sharpe_ci95": None, "return_ci95_pct": None}
+    rng = np.random.default_rng(seed)
+    sharpes, totals = [], []
+    n_blocks = int(np.ceil(n / block))
+    for _ in range(n_boot):
+        starts = rng.integers(0, n - block + 1, size=n_blocks)
+        sample = np.concatenate([rets[s:s + block] for s in starts])[:n]
+        sd = sample.std(ddof=1)
+        if sd > 0:
+            sharpes.append(sample.mean() / sd * np.sqrt(WEEKS_PER_YEAR))
+        totals.append((np.prod(1 + sample) - 1) * 100)
+    return {
+        "sharpe_ci95": [round(float(np.percentile(sharpes, 2.5)), 3),
+                        round(float(np.percentile(sharpes, 97.5)), 3)],
+        "return_ci95_pct": [round(float(np.percentile(totals, 2.5)), 2),
+                            round(float(np.percentile(totals, 97.5)), 2)],
+        "prob_sharpe_positive": round(float(np.mean(np.array(sharpes) > 0)), 3),
+        "n_bootstrap": n_boot, "block_weeks": block,
+    }

@@ -1,4 +1,4 @@
-"""Walk-forward backtest / paper trading engine (v3).
+"""Walk-forward backtest / paper trading engine (v4).
 
 Honesty rules (unchanged since v1):
 - At rebalance date t, the model trains ONLY on samples whose 5-day
@@ -34,7 +34,10 @@ V2_TURNOVER = {"rebalance_every": 2, "buffer": 3, "turnover_cap": 0.60}
 
 _MODEL_GENES = ("model_mix", "feature_set", "target", "n_estimators",
                 "max_depth", "learning_rate", "subsample",
-                "colsample_bytree", "reg_lambda", "min_child_weight")
+                "colsample_bytree", "reg_lambda", "min_child_weight",
+                "et_leaf", "et_max_features", "et_trees", "ridge_alpha",
+                "meta_label")
+EMBARGO_DAYS = 5  # v4: extra purge beyond the 5d target window
 
 _ctx_cache: dict = {}
 
@@ -64,13 +67,62 @@ def _model_key(genome: dict) -> tuple:
     return tuple(genome.get(g) for g in _MODEL_GENES)
 
 
+def _trained(feat, genome, feature_cols, train_date, cache):
+    """Train (and cache) model+meta for a train_date. Pure speed cache:
+    same seed/data -> identical model as refitting per predict date."""
+    key = ("trained", _model_key(genome), str(train_date.date()))
+    if cache is not None and key in cache:
+        return cache[key]
+    ctx = _context(feat)
+    pos = ctx["pos"][train_date]
+    cutoff = pd.Timestamp(ctx["dates"][max(pos - HORIZON - EMBARGO_DAYS, 0)])
+    target_col = genome.get("target", "target")
+    train_start = cutoff - pd.Timedelta(days=4 * 365)
+    train = feat[(feat["date"] <= cutoff) & (feat["date"] >= train_start)]
+    train = train.dropna(subset=feature_cols + [target_col])
+    sample_dates = np.sort(train["date"].unique())[::HORIZON]
+    train = train[train["date"].isin(sample_dates)]
+    if len(train) < 200:
+        return None
+    model, _ = make_model(genome)
+    meta = None
+    if genome.get("meta_label"):
+        # Meta-labelling: primary on first 75% of train dates, logistic
+        # filter learns P(beat cross-sectional median) on last 25%.
+        dates_sorted = np.sort(train["date"].unique())
+        split = dates_sorted[int(len(dates_sorted) * 0.75)]
+        tr_a, tr_b = train[train["date"] < split], train[train["date"] >= split]
+        primary_a, _ = make_model(genome)
+        primary_a.fit(tr_a[feature_cols], tr_a[target_col])
+        base_b = np.asarray(primary_a.predict(tr_b[feature_cols]), dtype=float)
+        base_b_rank = pd.Series(base_b, index=tr_b.index).groupby(
+            tr_b["date"].values).rank(pct=True).values
+        y_meta = tr_b[target_col].values > np.nanmedian(tr_b[target_col].values)
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.pipeline import make_pipeline
+        from sklearn.preprocessing import StandardScaler
+        meta = make_pipeline(StandardScaler(),
+                             LogisticRegression(alpha=2.0, max_iter=500))
+        meta.fit(_meta_X(tr_b, base_b_rank), y_meta)
+    model.fit(train[feature_cols], train[target_col])
+    out = (model, meta)
+    if cache is not None:
+        cache[key] = out
+    return out
+
+
+_META_COLS = ["vol_20", "ret_60", "rsi_14", "volume_z"]
+
+
+def _meta_X(frame, base_pred):
+    X = frame[_META_COLS].copy()
+    X["base_pred"] = base_pred
+    return X.fillna(X.median()).fillna(0.0)
+
+
 def _predict(feat, genome, feature_cols, train_date, predict_date,
              cache: dict | None):
-    """Predictions for predict_date from a model trained at train_date.
-
-    Training samples: rolling 4y window ending at the cutoff whose
-    5-day target window finished by train_date. Returns (today, preds).
-    """
+    """Predictions for predict_date; training purged+embargoed."""
     ctx = _context(feat)
     today = ctx["by_date"].get(predict_date)
     if today is None:
@@ -86,22 +138,17 @@ def _predict(feat, genome, feature_cols, train_date, predict_date,
             tickers, preds = cache[cache_key]
             today = today.set_index("ticker").loc[tickers].reset_index()
             return today, np.asarray(preds)
-    pos = ctx["pos"][train_date]
-    cutoff = pd.Timestamp(ctx["dates"][max(pos - HORIZON, 0)])
-    target_col = genome.get("target", "target")
-    train_start = cutoff - pd.Timedelta(days=4 * 365)
-    train = feat[(feat["date"] <= cutoff) & (feat["date"] >= train_start)]
-    train = train.dropna(subset=feature_cols + [target_col])
-    # Weekly-sampled training rows: the 5-day target windows of daily
-    # samples overlap almost completely, so daily rows add compute and
-    # label correlation, not information. One sample per week per stock.
-    sample_dates = np.sort(train["date"].unique())[::HORIZON]
-    train = train[train["date"].isin(sample_dates)]
-    if len(train) < 200:
+    trained = _trained(feat, genome, feature_cols, train_date, cache)
+    if trained is None:
         return None, None
-    model, _ = make_model(genome)
-    model.fit(train[feature_cols], train[target_col])
-    preds = np.asarray(model.predict(today[feature_cols]), dtype=float)
+    model, meta = trained
+    base = np.asarray(model.predict(today[feature_cols]), dtype=float)
+    if meta is not None:
+        base_rank = pd.Series(base).rank(pct=True).values
+        meta_prob = meta.predict_proba(_meta_X(today, base_rank))[:, 1]
+        preds = 0.5 * base_rank + 0.5 * meta_prob
+    else:
+        preds = base
     if cache is not None:
         cache[cache_key] = (list(today["ticker"]), preds.tolist())
     return today, preds
@@ -129,6 +176,8 @@ def run_strategy(feat: pd.DataFrame, genome: dict, start, end,
     rebalance_every = rebalance_every or int(genome.get("rebalance_every", 2))
     weighting = genome.get("weighting", "equal")
     regime = genome.get("regime", "none")
+    if turnover_cap is None or "turnover_cap" in genome:
+        turnover_cap = float(genome.get("turnover_cap", 0.60))
     trader = PaperTrader(capital=capital, cost_bps=COST_BPS)
     gate = RiskGate()
     gate.peak_equity = capital
@@ -166,7 +215,16 @@ def run_strategy(feat: pd.DataFrame, genome: dict, start, end,
         top_k = int(genome["top_k"])
         ranked_all = today[today["pred"] > hurdle].sort_values(
             "pred", ascending=False)
-        chosen = list(ranked_all.head(top_k)["ticker"])
+        # v4 abstention: too few names clear the calibrated hurdle ->
+        # hold previous portfolio (or cash if none) instead of forcing
+        # concentrated low-confidence trades.
+        abstain_min = int(genome.get("abstain_min_names", 0))
+        if abstain_min and len(ranked_all) < abstain_min and trader.weights:
+            chosen = list(trader.weights)
+        else:
+            chosen = list(ranked_all.head(top_k)["ticker"])
+        pred_of = dict(zip(today["ticker"], today["pred"]))
+        swap_margin = float(genome.get("swap_margin", 0.0))
         if buffer and trader.weights:
             rank_of = {t: r for r, t in enumerate(ranked_all["ticker"])}
             for held in list(trader.weights):
@@ -174,17 +232,37 @@ def run_strategy(feat: pd.DataFrame, genome: dict, start, end,
                     continue
                 entrants = [t for t in reversed(chosen)
                             if t not in trader.weights]
-                if entrants:
+                # Cost-aware: entrant must beat held by swap_margin
+                # (expected edge > round-trip cost) to justify switching.
+                if entrants and pred_of.get(entrants[0], 0) <= \
+                        pred_of.get(held, 0) + swap_margin:
+                    chosen[chosen.index(entrants[0])] = held
+                elif entrants and swap_margin == 0.0:
                     chosen[chosen.index(entrants[0])] = held
         vols = dict(zip(today["ticker"], today["vol_20"].fillna(0)))
         proposed = _weights(chosen, vols, weighting)
+        # v4 core-satellite: core_weight in equal-weight all stocks
+        # (index-like), rest active. Benchmark-aware by construction.
+        core_w = float(genome.get("core_weight", 0.0))
+        if core_w > 0:
+            all_t = list(today["ticker"])
+            core = {t: core_w / len(all_t) for t in all_t}
+            proposed = {t: core.get(t, 0.0) + (1 - core_w) * proposed.get(t, 0.0)
+                        for t in set(core) | set(proposed)}
         # Market-regime filter (strategy choice, validated pre-OOS).
         if regime != "none" and "idx_dist_ma200" in today_all:
             idx_dist = today_all["idx_dist_ma200"].iloc[0]
-            if pd.notna(idx_dist) and idx_dist < 0:
-                scale = 0.5 if regime == "half" else 0.0
-                proposed = {t: w * scale for t, w in proposed.items()
-                            if w * scale > 1e-9}
+            if pd.notna(idx_dist):
+                if regime == "scale":
+                    # Continuous exposure: 100% when index >=5% above
+                    # 200DMA, scaling to 20% at -11% below. No binary cliff.
+                    scale = float(min(1.0, max(0.2, 0.68 + 6.4 * idx_dist)))
+                    proposed = {t: w * scale for t, w in proposed.items()
+                                if w * scale > 1e-9}
+                elif idx_dist < 0:
+                    scale = 0.5 if regime == "half" else 0.0
+                    proposed = {t: w * scale for t, w in proposed.items()
+                                if w * scale > 1e-9}
         weights = gate.apply(proposed, vols, date)
         if turnover_cap is not None and trader.weights:
             current = dict(trader.weights)

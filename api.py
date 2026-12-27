@@ -29,7 +29,7 @@ app = FastAPI(
     title="AI Trading Revolution — Demo Agent API",
     description="Self-evolving AI trading agent on DEMO money. "
                 "Paper orders only; real broker hard-blocked.",
-    version="3.0.0",
+    version="4.0.0",
 )
 app.add_middleware(
     CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
@@ -79,7 +79,8 @@ def portfolio():
 def metrics():
     results = _load_json("results.json")
     keys = ["version", "oos_paper_trading_period",
-            "self_evolving_agent_v3", "default_ensemble_v3_no_evolution",
+            "self_evolving_agent_v4", "default_v4_no_evolution",
+            "v4_mistake_rectification",
             "buy_and_hold_equal_weight", "momentum_top5",
             "recorded_history_same_oos", "sharpe_significance",
             "validation_summary"]

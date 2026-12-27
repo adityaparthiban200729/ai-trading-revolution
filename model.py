@@ -56,15 +56,18 @@ def _make_member(kind: str, params: dict, seed: int):
     if kind == "et":
         from sklearn.ensemble import ExtraTreesRegressor
 
+        # v4: stronger regularisation genes (et_leaf / et_max_features).
         return ExtraTreesRegressor(
-            n_estimators=80, min_samples_leaf=5, max_features=0.8,
+            n_estimators=int(params.get("et_trees", 80)),
+            min_samples_leaf=int(params.get("et_leaf", 5)),
+            max_features=float(params.get("et_max_features", 0.8)),
             n_jobs=2, random_state=seed)
     if kind == "ridge":
         from sklearn.linear_model import Ridge
         from sklearn.pipeline import make_pipeline
         from sklearn.preprocessing import StandardScaler
 
-        return make_pipeline(StandardScaler(), Ridge(alpha=10.0))
+        return make_pipeline(StandardScaler(), Ridge(alpha=float(params.get("ridge_alpha", 10.0))))
     raise ValueError(f"unknown member {kind}")
 
 

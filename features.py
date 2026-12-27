@@ -1,4 +1,4 @@
-"""Feature engineering with NO lookahead (v3).
+"""Feature engineering with NO lookahead (v4).
 
 Every feature at date t uses only prices/volumes up to and including t.
 Targets (next-5-day raw return and its cross-sectional rank) are labels
@@ -39,7 +39,9 @@ SECTORS = {
 _RANKED = ["ret_5", "ret_20", "ret_60", "ret_120", "dist_ma50",
            "dist_ma200", "rsi_14", "vol_20", "vol_60", "volume_z",
            "dist_52w_high", "mom_vol_adj", "sector_rel_20",
-           "sector_rel_60", "drawdown_60"]
+           "sector_rel_60", "drawdown_60",
+           # v4 event proxies (no fake sentiment: see README)
+           "downside_vol_20", "vol_shock", "abs_ret_z", "vol_spike_5"]
 _MARKET = ["idx_dist_ma200", "idx_vol_20", "breadth_ma50"]
 
 FEATURE_SETS = {
@@ -53,6 +55,16 @@ FEATURE_SETS = {
     "v3core": [f"{c}_rank" for c in
                ["ret_20", "ret_60", "ret_120", "dist_ma200", "rsi_14",
                 "vol_20", "dist_52w_high", "sector_rel_60"]] + _MARKET,
+    # v4: v3 ranks + earnings/vol-event proxies + results-season flag.
+    # NOTE: no historical news-sentiment feature — no free point-in-time
+    # archive exists for NSE stocks (yfinance news = ~10 recent items,
+    # checked 2026-12-27). Sentiment is future work, not faked here.
+    "v4": [f"{c}_rank" for c in _RANKED] + _MARKET + ["is_results_season"],
+    "v4core": [f"{c}_rank" for c in
+               ["ret_20", "ret_60", "ret_120", "dist_ma200", "rsi_14",
+                "vol_20", "downside_vol_20", "vol_shock",
+                "dist_52w_high", "sector_rel_60"]]
+              + _MARKET + ["is_results_season"],
 }
 
 
@@ -98,6 +110,20 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
         g["mom_vol_adj"] = g["ret_60"] / g["vol_60"].replace(0, np.nan)
         g["drawdown_60"] = c / c.rolling(60).max() - 1
         g["dist_52w_high"] = c / c.rolling(252, min_periods=200).max() - 1
+        # v4 event proxies: downside vol, vol shock vs own history,
+        # |return| z-score, short volume spike (earnings/event footprint).
+        neg = daily_ret.clip(upper=0)
+        g["downside_vol_20"] = neg.rolling(20).std() * np.sqrt(252)
+        g["vol_shock"] = g["vol_20"] / g["vol_60"].replace(0, np.nan)
+        absr = daily_ret.abs()
+        g["abs_ret_z"] = ((absr - absr.rolling(60).mean())
+                          / absr.rolling(60).std().replace(0, np.nan))
+        g["vol_spike_5"] = (v.rolling(5).mean()
+                            / v.rolling(60).mean().replace(0, np.nan))
+        # Indian quarterly results seasons: Jan/Apr/Jul/Oct (+- a month
+        # of announcements). Calendar only — known in advance, no leak.
+        g["is_results_season"] = g["date"].dt.month.isin(
+            [1, 2, 4, 5, 7, 8, 10, 11]).astype(float)
         g["sector"] = SECTORS.get(ticker, "other")
         g["target"] = c.shift(-HORIZON) / c - 1
         g["fwd_ret"] = g["target"]

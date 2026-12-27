@@ -22,7 +22,7 @@ python main.py
 
 One command: real NSE data (yfinance, cached), **pre-OOS design
 validation**, 6 generations of evolution, out-of-sample paper trading,
-baselines, charts. Takes ~10 minutes on a small machine.
+baselines, charts. Takes ~4 minutes on a small machine.
 
 ## Run the live DEMO account + API + dashboard
 
@@ -66,60 +66,73 @@ code. CORS enabled; request validation via pydantic.
 A real broker plugs in later only with Aditya's explicit approval and
 his own credentials via a secure flow, risk gate still in front.
 
-## How it works
+## How it works (v4 — mistake rectification)
 
-1. **Features (no lookahead)** — returns/momentum (5–120d), MA
-   distances, RSI, volatility, volume, 52-week-high distance,
-   sector-relative momentum, market-regime features (index vs 200DMA,
-   index vol, breadth), all as cross-sectional ranks.
-2. **Models** — XGBoost, ExtraTrees, Ridge; ensembles average
-   cross-sectional prediction ranks. Target = cross-sectional rank of
-   next-5-day return (relative performance, matching top-k portfolios).
-3. **Pre-OOS validation** — every design choice is selected on inner
-   walk-forward folds ending **2025-06-30** (`validation.py`,
-   `validation.json`). The final OOS period is evaluated **once** and
-   never used for tuning.
-4. **Evolution** — population of strategy genomes scored walk-forward
-   with costs on trailing 36 months (3 robust sub-periods); champion
-   starts as the validated default; challenger needs +0.20 fitness to
-   replace it; champion trades the next quarter out-of-sample.
-5. **Portfolio** — top-k, buffer/no-trade band, turnover cap,
-   inverse-vol or equal sizing, biweekly/monthly rebalance, optional
-   index<200DMA regime filter (validated pre-OOS).
-6. **Risk gate (hard, non-evolvable)** — max 25% per stock, −20%
-   drawdown kill-switch (halt 4 cycles), >65% vol veto, −12% weekly
-   stop-loss. Evolution proposes; the gate disposes.
-7. **Memory** — every decision logged (`agent_memory.csv`).
+1. **Features (no lookahead)** — v3 ranks + v4 earnings/vol-event
+   proxies (downside vol, vol shock, |return| z, volume spike,
+   results-season flag). **No news sentiment**: checked 2026-12-27,
+   yfinance news returns only ~10 recent items/ticker — no free
+   point-in-time archive for NSE 2019–2025, so sentiment is NOT
+   faked. Future work: collect headlines point-in-time going
+   forward, FinBERT-score, lag 1 day, validate pre-OOS before use.
+2. **Models** — XGBoost + ExtraTrees + Ridge rank-averaged ensemble,
+   stronger regularisation options; optional **meta-labelling**
+   secondary logistic filter (calibrated P(beat median)).
+3. **Pre-OOS validation** — 70 v4 configs, folds ending 2025-06-30,
+   **purged + embargoed** training (+5d), **benchmark-aware
+   variance-penalised fitness** (Sharpe + 0.5·excess vs buy&hold
+   − DD − turnover; robust = 0.35·mean + 0.45·worst − 0.5·std).
+   OOS evaluated once, never tuned on.
+4. **Evolution** — simpler genome, mutation 0.10, promotion margin
+   0.30 (champion persistence), champion starts as validated default.
+5. **Portfolio options validated pre-OOS** — core-satellite,
+   continuous regime exposure scaling, abstention, cost swap-margin,
+   turnover-cap gene, monthly rebalance.
+6. **Risk gate (hard, non-evolvable)** — unchanged: 25% max/stock,
+   −20% kill-switch, >65% vol veto, −12% stop-loss.
+7. **Statistics** — PSR, deflated Sharpe (cumulative ~197 trials),
+   block-bootstrap 95% CIs.
 
-## v3 result (honest)
+### Mistake → fix → validation verdict → OOS result
 
-Validation (pre-OOS folds 2021-07→2025-06): Stage A winner
-**ExtraTrees + rank target + v3 features** (fitness +0.863; ens3 close
-behind +0.849, best mean Sharpe 1.825). Stage B winner: **top-8,
-biweekly, inverse-vol, regime filter off** (fitness +1.237; regime=half
-nearly tied +1.218 — the filter did not earn its place pre-OOS).
+| Mistake | Fix tried | Validation (pre-OOS) | OOS outcome |
+|---|---|---|---|
+| Overfits past | purge+embargo, simpler genome, strong reg, variance-penalised fitness, margin 0.30 | ✅ strong-reg ens3 won Stage A (+0.366 vs v3 baseline −0.165) | Evolved +7.47% vs v3 +2.58%; but one quarter −13.81% — overfit reduced, not cured |
+| Weak prediction 56% | meta-labelling, abstention, min-edge hurdle | ❌ meta/abstain/edge rejected for default (meta configs −0.072/−0.043 < winner); evolution later used meta gens 3–5 | Direction accuracy 54.5% — still weak, honest |
+| Trails buy&hold | benchmark-aware fitness, core-satellite | ✅ fitness adopted; ❌ core rejected (core 0.3 fitness 0.376 < 0.401) | +7.47% finally beats buy&hold +3.87% on return |
+| Costs eat profit | swap margin, turnover cap, monthly rebalance | ✅ monthly won; ❌ margin/cap rejected (near-tie 0.670 vs 0.675) | Turnover 19.4%/wk (v3 21.8%, v1 103%) |
+| Regime blindness | continuous exposure scaling | ⚠️ regime accepted but binary `half` beat `scale` in Stage B | Default (half) −2.83%; evolved champions mostly regime=none |
+| No news/sentiment | event proxies; sentiment checked, not faked | ✅ event features in winning config | FinBERT sentiment = future work |
+| Statistically weak | PSR/DSR cumulative + bootstrap CI | — | PSR 0.74, **deflated Sharpe 0.013**, Sharpe 95% CI [−1.48, +2.30] — **still not significant** |
+
+## v4 result (honest)
+
+Validation winner: **ens3 + v4 event features + strong regularisation,
+top-8, monthly, inverse-vol, regime=half** (core/abstain/meta/margin
+rejected by validation — kept in genome space for evolution).
 
 OOS 2025-07-01 → 2026-12-24, ₹1,00,000 virtual, 15 bps/side:
 
 | Strategy | Return | Sharpe | Sortino | MaxDD | Win% | Turnover/wk | Final ₹ |
 |---|---|---|---|---|---|---|---|
-| **Self-evolving v3** | **+2.58%** | **0.417** | 0.743 | **−9.96%** | 46.7 | **21.8%** | 102,583 |
-| v3 validated default (no evolution) | −8.46% | −0.198 | −0.340 | −18.50% | 48.6 | 30.4% | 91,542 |
+| **Self-evolving v4** | **+7.47%** | **0.521** | 1.090 | −16.56% | 52.0 | 19.4% | 107,472 |
+| v4 validated default (no evolution) | −2.83% | −0.029 | −0.043 | −14.66% | 48.6 | 14.7% | 97,171 |
+| Self-evolving v3 | +2.58% | 0.417 | 0.743 | −9.96% | 46.7 | 21.8% | 102,583 |
 | Self-evolving v2 | −10.51% | −0.307 | −0.555 | −25.06% | 46.7 | 33.5% | 89,491 |
 | Self-evolving v1 | −16.70% | −0.256 | −0.358 | −26.39% | 52.0 | 103.0% | 83,299 |
 | Default XGBoost v2 (no evolution) | +5.87% | 0.832 | 1.670 | −18.08% | 50.0 | 121.9% | 105,869 |
 | Buy & hold equal-weight | +3.87% | 0.264 | 0.471 | −14.96% | 54.1 | 0% | 103,866 |
 | Momentum top-5 | −13.95% | −0.382 | −0.584 | −25.20% | 40.5 | 50.5% | 86,054 |
 
-Read honestly: v3 evolution finally beats its own validated default,
-v1 and v2, with the lowest drawdown and turnover — but it still
-trails buy-and-hold on return and the old default XGBoost overall.
-**Deflated Sharpe probability is 0.021** (PSR vs zero 0.69; ~91
-configs tried): not statistically convincing evidence of skill.
-Validation-fold returns were far stronger than OOS — regime change /
-selection bias is real, and that gap is itself the finding. Further
-tuning against this OOS period would be overfitting; the honest next
-step is live demo trading on future data (now running via the API).
+Read honestly: v4 evolved is the best return yet and finally beats
+buy-and-hold, with lower turnover — but drawdown is worse than v3
+(−16.56% vs −9.96%), one OOS quarter lost −13.81%, direction
+accuracy is 54.5%, and **deflated Sharpe probability is 0.013**
+(PSR 0.74; bootstrap Sharpe CI includes zero): still NOT
+statistically convincing evidence of skill. The validated default
+lost money OOS despite winning validation — regime/selection bias
+remains the central finding. Further tuning on this OOS would be
+overfitting; next honest step is live demo trading on future data.
 
 ## Architecture
 
@@ -142,7 +155,7 @@ main.py         Validation -> evolution -> OOS -> outputs
 
 ## Outputs
 
-`results.json` (v1/v2/v3 comparison, significance), `validation.json`
+`results.json` (v1–v4 comparison, significance, bootstrap CIs), `validation.json`
 (every config tried pre-OOS), `equity_curve.png`,
 `evolution_fitness.png`, `trades.csv`, `evolution_log.csv`,
 `champion_history.json`, `agent_memory.csv`, `demo_account.json`
@@ -153,7 +166,7 @@ main.py         Validation -> evolution -> OOS -> outputs
 - Survivorship bias (today's constituents applied to history).
 - Close-price fills; no intraday slippage/liquidity beyond 15 bps.
 - No taxes/STT/brokerage slabs beyond flat cost.
-- 55 validation configs on shared folds → winner's score biased up;
+- 70 v4 + 55 v3 validation configs on shared folds → winner's score biased up;
   deflated Sharpe reported for exactly this reason.
 - Market prediction is genuinely hard; expect stretches of losing to
   buy-and-hold. That honesty is the point of the project.

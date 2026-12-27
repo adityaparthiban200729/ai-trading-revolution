@@ -23,7 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def load_genome() -> dict:
-    """Validated v3 genome if main.py has run, else declared default."""
+    """Validated v4 genome if main.py has run, else declared default."""
     for name in ("validation.json", "results.json"):
         path = os.path.join(HERE, name)
         if os.path.exists(path):
@@ -80,16 +80,36 @@ def agent_tick(broker: DemoBroker) -> dict:
     hurdle = (0.5 + genome.get("min_edge", 0.0)
               if genome.get("target") == "target_rank"
               else genome.get("min_edge", 0.0))
-    chosen = [s["ticker"] for s in sig["signals"]
-              if s["score"] > hurdle][:int(genome["top_k"])]
+    passing = [s["ticker"] for s in sig["signals"] if s["score"] > hurdle]
+    # v4 abstention: too few confident names -> keep current positions.
+    abstain_min = int(genome.get("abstain_min_names", 0))
+    current = [p["ticker"] for p in broker.positions()]
+    if abstain_min and len(passing) < abstain_min and current:
+        chosen = current
+    else:
+        chosen = passing[:int(genome["top_k"])]
     vols = dict(zip(today["ticker"], today["vol_20"].fillna(0)))
     prices = dict(zip(today["ticker"], today["close"].astype(float)))
     weights = _weights(chosen, vols, genome.get("weighting", "invvol"))
+    # v4 core-satellite
+    core_w = float(genome.get("core_weight", 0.0))
+    if core_w > 0:
+        all_t = list(today["ticker"])
+        core = {t: core_w / len(all_t) for t in all_t}
+        weights = {t: core.get(t, 0.0) + (1 - core_w) * weights.get(t, 0.0)
+                   for t in set(core) | set(weights)}
     regime = genome.get("regime", "none")
-    idx_dist = sig["index_vs_200dma_pct"]
-    if regime != "none" and idx_dist is not None and idx_dist < 0:
-        scale = 0.5 if regime == "half" else 0.0
-        weights = {t: w * scale for t, w in weights.items() if w * scale > 1e-9}
+    idx_pct = sig["index_vs_200dma_pct"]
+    if regime != "none" and idx_pct is not None:
+        idx_dist = idx_pct / 100.0
+        if regime == "scale":
+            scale = float(min(1.0, max(0.2, 0.68 + 6.4 * idx_dist)))
+            weights = {t: w * scale for t, w in weights.items()
+                       if w * scale > 1e-9}
+        elif idx_dist < 0:
+            scale = 0.5 if regime == "half" else 0.0
+            weights = {t: w * scale for t, w in weights.items()
+                       if w * scale > 1e-9}
     broker.state["last_signals"] = sig["signals"]
     orders = broker.rebalance_to_weights(
         weights, prices, vols,
