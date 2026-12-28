@@ -15,7 +15,7 @@ import pandas as pd
 
 from backtest import _predict, _weights
 from broker import DemoBroker
-from data import load_data
+from data import latest_intraday_prices, load_data
 from evolution import DEFAULT_GENOME
 from features import FEATURE_SETS, build_features
 
@@ -44,8 +44,20 @@ def latest_signals(genome: dict | None = None) -> dict:
     genome = genome or load_genome()
     df, source = load_data(use_cache=False)
     feat = build_features(df)
-    latest = feat["date"].max()
-    today, preds = _predict(feat, genome, FEATURE_SETS[genome["feature_set"]],
+    feature_cols = FEATURE_SETS[genome["feature_set"]]
+    # At market open the newest daily bar can be partial (e.g. stocks
+    # present but the index bar missing, so index features are NaN for
+    # every name). Signals are daily, so use the latest date with
+    # complete features instead of failing the tick.
+    latest = None
+    for date in sorted(feat["date"].unique(), reverse=True):
+        if not feat[feat["date"] == date].dropna(
+                subset=feature_cols).empty:
+            latest = date
+            break
+    if latest is None:
+        raise RuntimeError("no features available for latest date")
+    today, preds = _predict(feat, genome, feature_cols,
                             latest, latest, cache=None)
     if today is None:
         raise RuntimeError("no features available for latest date")
@@ -61,6 +73,17 @@ def latest_signals(genome: dict | None = None) -> dict:
     } for i, (_, row) in enumerate(today.iterrows())]
     idx_dist = today["idx_dist_ma200"].iloc[0] \
         if "idx_dist_ma200" in today else None
+    # Latest daily close per stock can be newer than the signals date
+    # (partial bar at market open); execution should use that price.
+    stocks = df[df["ticker"] != "^NSEI"].sort_values("date")
+    latest_rows = stocks.groupby("ticker").tail(1)
+    latest_prices = dict(zip(latest_rows["ticker"],
+                             latest_rows["close"].astype(float)))
+    latest_price_date = str(pd.Timestamp(
+        latest_rows["date"].max()).date())
+    for s in signals:
+        if s["ticker"] in latest_prices:
+            s["last_price"] = round(latest_prices[s["ticker"]], 2)
     return {
         "as_of": str(pd.Timestamp(latest).date()),
         "data_source": source,
@@ -69,6 +92,8 @@ def latest_signals(genome: dict | None = None) -> dict:
                                 if pd.notna(idx_dist) else None),
         "signals": signals,
         "_today": today,
+        "_latest_prices": latest_prices,
+        "_latest_price_date": latest_price_date,
     }
 
 
@@ -77,6 +102,8 @@ def agent_tick(broker: DemoBroker) -> dict:
     genome = load_genome()
     sig = latest_signals(genome)
     today = sig.pop("_today")
+    latest_prices = sig.pop("_latest_prices", {})
+    latest_price_date = sig.pop("_latest_price_date", sig["as_of"])
     hurdle = (0.5 + genome.get("min_edge", 0.0)
               if genome.get("target") == "target_rank"
               else genome.get("min_edge", 0.0))
@@ -90,6 +117,22 @@ def agent_tick(broker: DemoBroker) -> dict:
         chosen = passing[:int(genome["top_k"])]
     vols = dict(zip(today["ticker"], today["vol_20"].fillna(0)))
     prices = dict(zip(today["ticker"], today["close"].astype(float)))
+    prices.update(latest_prices)
+    # Execute/value at the latest intraday price, not yesterday's close,
+    # so the 9:15/11:00/13:00/15:00 demo ticks see the moving market.
+    # But never let a stale intraday bar (e.g. last session's close at
+    # 09:15, before today's delayed bars arrive) overwrite a newer
+    # daily price.
+    intraday, price_as_of = latest_intraday_prices(list(prices))
+    if intraday and price_as_of and \
+            str(price_as_of)[:10] < latest_price_date:
+        intraday, price_as_of = {}, None
+    prices.update(intraday)
+    for s in sig["signals"]:
+        if s["ticker"] in intraday:
+            s["last_price"] = round(intraday[s["ticker"]], 2)
+    if not intraday:
+        price_as_of = latest_price_date
     weights = _weights(chosen, vols, genome.get("weighting", "invvol"))
     # v4 core-satellite
     core_w = float(genome.get("core_weight", 0.0))
@@ -113,11 +156,19 @@ def agent_tick(broker: DemoBroker) -> dict:
     broker.state["last_signals"] = sig["signals"]
     orders = broker.rebalance_to_weights(
         weights, prices, vols,
-        reason=f"agent tick, data as of {sig['as_of']}")
+        reason=(f"agent tick, signals as of {sig['as_of']}, "
+                f"prices as of {price_as_of or sig['as_of']}"),
+        signal_date=sig["as_of"],
+        trade_date=str(price_as_of or sig["as_of"])[:10])
     return {
         "as_of": sig["as_of"], "data_source": sig["data_source"],
+        "price_as_of": price_as_of,
+        "price_source": ("yfinance 5m intraday (~15m delayed)"
+                         if intraday else
+                         "yfinance daily latest (intraday stale/unavailable)"),
         "target_weights": {t: round(w, 4) for t, w in weights.items()},
         "orders_placed": orders,
+        "execution_report": getattr(broker, "last_execution_report", None),
         "account": broker.account(),
         "positions": broker.positions(),
         "top_signals": sig["signals"][:10],

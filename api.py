@@ -23,7 +23,10 @@ from agent_live import agent_tick, latest_signals, load_genome
 from broker import DemoBroker
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-broker = DemoBroker()
+# DEMO_STATE_FILE lets tests run the API on a COPY of the demo account
+# without touching the real demo_account.json.
+broker = DemoBroker(os.environ.get(
+    "DEMO_STATE_FILE", os.path.join(HERE, "demo_account.json")))
 
 app = FastAPI(
     title="AI Trading Revolution — Demo Agent API",
@@ -66,7 +69,9 @@ def health():
 @app.get("/signals", dependencies=[Depends(require_api_key)])
 def signals():
     sig = latest_signals()
-    sig.pop("_today", None)
+    for key in list(sig):
+        if key.startswith("_"):
+            sig.pop(key, None)
     return sig
 
 

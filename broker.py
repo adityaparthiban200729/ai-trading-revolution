@@ -18,7 +18,7 @@ import json
 import os
 import threading
 from abc import ABC, abstractmethod
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from risk import RiskGate
 
@@ -26,6 +26,39 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(HERE, "demo_account.json")
 COST_BPS = 15.0
 STARTING_CASH = 100_000.0
+
+# --- Live execution rules (declared 2026-12-28 after first live day) ---
+# Evidence: 35 orders in 4 intraday ticks on ONE daily signal, tiny
+# Rs 10-400 trims, LT bought->sold->re-bought same day. These are
+# execution-discipline rules for the live demo only; they are NOT
+# backtest parameters and were not tuned on the OOS period.
+MIN_TRADE_INR = 500.0          # skip orders below max(this, 0.5% equity)
+MIN_TRADE_EQUITY_FRAC = 0.005
+NO_TRADE_BAND = 0.02           # rebalance only if weight drift > 2pp
+INTRADAY_DRIFT_BREACH = 0.05   # repeat-signal ticks act only beyond 5pp
+REBUY_COOLDOWN_TRADING_DAYS = 2  # fully sold -> no re-buy for 2 trading days
+DAILY_TURNOVER_CAP = 0.30        # one-way turnover (gross/2) <= 30% equity/day
+# Full exits and risk-gate-forced trades are exempt from min-size/band/
+# turnover rules. Initial deployment from mostly-cash is exempt from
+# the turnover cap (otherwise the first portfolio could never form).
+
+
+def _business_days_between(start: date, end: date) -> int:
+    """Trading-day approximation: weekdays strictly after start, to end."""
+    if end <= start:
+        return 0
+    days, cur = 0, start
+    while cur < end:
+        cur += timedelta(days=1)
+        if cur.weekday() < 5:
+            days += 1
+    return days
+
+
+def _parse_date(value) -> date:
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value)[:10])
 
 
 class BrokerAdapter(ABC):
@@ -75,8 +108,21 @@ class DemoBroker(BrokerAdapter):
     def _load(self) -> dict:
         if os.path.exists(self.state_file):
             with open(self.state_file) as f:
-                return json.load(f)
+                state = json.load(f)
+            state.setdefault("execution", self._fresh_execution())
+            return state
         return self._fresh()
+
+    @staticmethod
+    def _fresh_execution() -> dict:
+        return {
+            "last_signal_date": None,
+            "last_rebalance_date": None,
+            "last_rebalance_signal_date": None,
+            "sold_full": {},       # ticker -> ISO date of full exit
+            "bought_new": {},      # ticker -> ISO date of new position
+            "daily_gross_inr": {},  # ISO date -> gross traded value
+        }
 
     @staticmethod
     def _fresh() -> dict:
@@ -93,6 +139,8 @@ class DemoBroker(BrokerAdapter):
             "peak_equity": STARTING_CASH,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "ticks": 0,
+            "execution": DemoBroker._fresh_execution(),
+            "last_execution_report": None,
         }
 
     def _save(self):
@@ -251,34 +299,183 @@ class DemoBroker(BrokerAdapter):
         return order
 
     def rebalance_to_weights(self, target_weights: dict, prices: dict,
-                             vols: dict, reason: str) -> list[dict]:
-        """Agent tick rebalance: risk-gated, sells first then buys."""
+                             vols: dict, reason: str,
+                             signal_date=None, trade_date=None) -> list[dict]:
+        """Agent tick rebalance: risk-gated, sells first then buys.
+
+        Live execution rules (see constants at top): minimum trade
+        size, 2pp no-trade band, flip-flop cooldown, signal-date
+        guard (repeat-signal intraday ticks only mark-to-market +
+        risk checks; at most one rebalance per trading day), and a
+        30%-of-equity daily one-way turnover cap. Full exits and
+        risk-gate-forced trades are exempt from size/band/cap rules.
+        Skipped/blocked trades are counted in last_execution_report
+        and blocked flip-flops are logged to activity.
+        """
+        trade_date = _parse_date(trade_date) if trade_date else \
+            datetime.now(timezone.utc).date()
+        signal_date = _parse_date(signal_date) if signal_date else trade_date
         with self._lock:
             self.state["last_prices"].update(prices)
             eq = self.equity(prices)
             self.gate.update_equity(eq, "demo")
             weights = self.gate.apply(target_weights, vols, "demo")
-            orders = []
-            # Sells first to free cash.
+            ex = self.state.setdefault("execution",
+                                       self._fresh_execution())
+            min_trade = max(MIN_TRADE_INR, MIN_TRADE_EQUITY_FRAC * eq)
+            repeat_signal = (
+                ex.get("last_rebalance_signal_date") == signal_date.isoformat())
+            already_today = (
+                ex.get("last_rebalance_date") == trade_date.isoformat())
+            mtm_only = repeat_signal or already_today
+            deploying = self.state["cash"] > 0.5 * eq
+            day_key = trade_date.isoformat()
+            gross_today = float(ex["daily_gross_inr"].get(day_key, 0.0))
+            cap_gross = 2 * DAILY_TURNOVER_CAP * eq  # one-way cap, gross terms
+            skipped = {"min_trade": 0, "no_trade_band": 0,
+                       "signal_guard": 0, "turnover_cap": 0,
+                       "flip_flop_cooldown": 0, "insufficient_cash": 0}
+            blocked = []
+
+            def risk_forced(ticker):
+                # Gate removed a targeted name, halted, cap breach, or
+                # stop-loss level vs average cost: always allowed out.
+                if self.gate.halted:
+                    return True
+                if target_weights.get(ticker, 0) > 0 and ticker not in weights:
+                    return True
+                pos = self.state["positions"].get(ticker)
+                if pos and prices.get(ticker):
+                    cur_w = pos["qty"] * prices[ticker] / max(eq, 1.0)
+                    if cur_w > self.gate.max_position_weight + 1e-9:
+                        return True
+                    if pos["avg_price"] and \
+                            prices[ticker] / pos["avg_price"] - 1 \
+                            <= self.gate.stop_loss:
+                        return True
+                return False
+
+            sells, buys = [], []
             for ticker in list(self.state["positions"]):
+                if not prices.get(ticker):
+                    continue
+                cur_value = self.state["positions"][ticker]["qty"] * prices[ticker]
                 target_value = weights.get(ticker, 0.0) * eq
-                current_value = (self.state["positions"][ticker]["qty"]
-                                 * prices.get(ticker, 0))
-                if current_value > target_value + 1.0 and prices.get(ticker):
-                    qty = (current_value - target_value) / prices[ticker]
-                    orders.append(self._fill(ticker, "SELL", qty,
-                                             prices[ticker], reason))
+                diff = cur_value - target_value
+                if diff <= 1.0:
+                    continue
+                full_exit = weights.get(ticker, 0.0) <= 0
+                forced = risk_forced(ticker)
+                drift = abs(diff) / max(eq, 1.0)
+                if mtm_only and not forced and drift <= INTRADAY_DRIFT_BREACH:
+                    skipped["signal_guard"] += 1
+                    continue
+                if not full_exit and not forced and drift <= NO_TRADE_BAND:
+                    skipped["no_trade_band"] += 1
+                    continue
+                if not full_exit and not forced and diff < min_trade:
+                    skipped["min_trade"] += 1
+                    continue
+                bought = ex["bought_new"].get(ticker)
+                if full_exit and not forced and bought and \
+                        _parse_date(bought) == trade_date:
+                    skipped["flip_flop_cooldown"] += 1
+                    blocked.append(f"SELL {ticker} blocked: bought today, "
+                                   "same-day full exit cooldown")
+                    continue
+                sells.append({"ticker": ticker, "side": "SELL",
+                              "value": diff, "drift": drift,
+                              "full_exit": full_exit, "forced": forced})
             for ticker, w in weights.items():
                 if not prices.get(ticker):
                     continue
-                current_value = (self.state["positions"]
-                                 .get(ticker, {"qty": 0})["qty"]
-                                 * prices[ticker])
+                cur_value = (self.state["positions"]
+                             .get(ticker, {"qty": 0})["qty"] * prices[ticker])
                 target_value = w * eq
-                if target_value > current_value + 1.0:
-                    qty = (target_value - current_value) / prices[ticker]
-                    orders.append(self._fill(ticker, "BUY", qty,
-                                             prices[ticker], reason))
+                diff = target_value - cur_value
+                if diff <= 1.0:
+                    continue
+                new_position = cur_value <= 0
+                drift = abs(diff) / max(eq, 1.0)
+                if mtm_only and drift <= INTRADAY_DRIFT_BREACH:
+                    skipped["signal_guard"] += 1
+                    continue
+                if drift <= NO_TRADE_BAND:
+                    skipped["no_trade_band"] += 1
+                    continue
+                if diff < min_trade:
+                    skipped["min_trade"] += 1
+                    continue
+                sold = ex["sold_full"].get(ticker)
+                if new_position and sold and _business_days_between(
+                        _parse_date(sold), trade_date) \
+                        < REBUY_COOLDOWN_TRADING_DAYS:
+                    skipped["flip_flop_cooldown"] += 1
+                    blocked.append(
+                        f"BUY {ticker} blocked: fully sold {sold}, "
+                        f"{REBUY_COOLDOWN_TRADING_DAYS}-trading-day "
+                        "re-buy cooldown")
+                    continue
+                buys.append({"ticker": ticker, "side": "BUY",
+                             "value": diff, "drift": drift,
+                             "full_exit": False, "forced": False,
+                             "new_position": new_position})
+            # Priority: risk exits, full exits/new names, then drift.
+            sells.sort(key=lambda c: (not c["forced"], not c["full_exit"],
+                                      -c["drift"]))
+            buys.sort(key=lambda c: (not c["new_position"], -c["drift"]))
+
+            orders = []
+            for cand in sells + buys:
+                ticker, price = cand["ticker"], prices[cand["ticker"]]
+                value = cand["value"]
+                if cand["side"] == "BUY":
+                    affordable = self.state["cash"] / (1 + COST_BPS / 1e4)
+                    if affordable < min_trade and not cand["forced"]:
+                        skipped["insufficient_cash"] += 1
+                        continue
+                    value = min(value, affordable)
+                exempt = cand["forced"] or cand["full_exit"] or deploying
+                if not exempt and gross_today + value > cap_gross:
+                    skipped["turnover_cap"] += 1
+                    continue
+                pre_qty = self.state["positions"].get(
+                    ticker, {"qty": 0.0})["qty"]
+                order = self._fill(ticker, cand["side"], value / price,
+                                   price, reason)
+                orders.append(order)
+                if order["status"] != "FILLED":
+                    continue
+                gross_today += order["value_inr"]
+                post_qty = self.state["positions"].get(
+                    ticker, {"qty": 0.0})["qty"]
+                if cand["side"] == "SELL" and pre_qty > 0 and post_qty <= 1e-9:
+                    ex["sold_full"][ticker] = day_key
+                if cand["side"] == "BUY" and pre_qty <= 1e-9 and post_qty > 0:
+                    ex["bought_new"][ticker] = day_key
+            ex["daily_gross_inr"][day_key] = round(gross_today, 2)
+            ex["last_signal_date"] = signal_date.isoformat()
+            if not mtm_only:
+                ex["last_rebalance_date"] = day_key
+                ex["last_rebalance_signal_date"] = signal_date.isoformat()
+            for msg in blocked:
+                self._log("Flip-flop cooldown: " + msg)
+            report = {
+                "signal_date": signal_date.isoformat(),
+                "trade_date": day_key,
+                "mode": "mark_to_market_only" if mtm_only else "rebalance",
+                "min_trade_inr": round(min_trade, 2),
+                "orders_placed": len([o for o in orders
+                                      if o["status"] == "FILLED"]),
+                "skipped": skipped,
+                "blocked_flip_flops": blocked,
+                "daily_gross_turnover_inr": round(gross_today, 2),
+                "daily_oneway_turnover_pct_equity": round(
+                    50 * gross_today / max(eq, 1.0), 2),
+                "cash_inr": round(self.state["cash"], 2),
+            }
+            self.state["last_execution_report"] = report
+            self.last_execution_report = report
             self.state["ticks"] += 1
             eq = self.equity(prices)
             self.state["peak_equity"] = max(self.state["peak_equity"], eq)
@@ -287,7 +484,9 @@ class DemoBroker(BrokerAdapter):
                 "equity": round(eq, 2),
                 "cash": round(self.state["cash"], 2)})
             self._log(f"Agent tick #{self.state['ticks']}: equity "
-                      f"Rs {eq:,.2f}, {len(orders)} paper orders ({reason})")
+                      f"Rs {eq:,.2f}, {report['orders_placed']} paper "
+                      f"orders, skipped {sum(skipped.values())} "
+                      f"({report['mode']}; {reason})")
             self._save()
             return orders
 
@@ -302,5 +501,16 @@ class DemoBroker(BrokerAdapter):
             "halted": self.gate.halted,
             "peak_equity_inr": round(self.state["peak_equity"], 2),
             "veto_log_recent": self.gate.veto_log[-10:],
+            "execution_rules": {
+                "min_trade": "max(Rs 500, 0.5% equity); full/risk exits exempt",
+                "no_trade_band_pp": NO_TRADE_BAND * 100,
+                "rebuy_cooldown_trading_days": REBUY_COOLDOWN_TRADING_DAYS,
+                "same_day_full_exit_of_new_buy": "blocked unless risk-forced",
+                "signal_guard": "repeat-signal intraday ticks mark-to-market "
+                                "+ risk checks only; max 1 rebalance/day",
+                "daily_oneway_turnover_cap_pct_equity":
+                    DAILY_TURNOVER_CAP * 100,
+            },
+            "last_execution_report": self.state.get("last_execution_report"),
             "real_broker": "NOT CONNECTED (hard-blocked stub)",
         }

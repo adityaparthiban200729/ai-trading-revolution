@@ -60,6 +60,32 @@ Optional API-key auth: set `TRADING_API_KEY` in the environment and
 send header `X-API-Key: <key>`. Unset = local-dev open. No secrets in
 code. CORS enabled; request validation via pydantic.
 
+### Live execution rules (added 2026-12-28, after first live day)
+
+First live day evidence: **35 orders in 4 intraday ticks on one daily
+signal**, 24 orders under ₹500 (smallest ₹9.70), LT bought 09:15 →
+sold 13:00 → re-bought 15:00 (~₹60 costs), cash always ~₹0. The
+backtest's monthly rebalance never churned like this; the live tick
+path had no execution discipline. Fixes (declared in `broker.py`,
+live-demo only — **not** backtest parameters, v4 OOS not rerun/tuned):
+
+| Live mistake | Fix |
+|---|---|
+| Tiny ₹10–400 trims bleed costs | Minimum trade size max(₹500, 0.5% equity); full/risk exits exempt |
+| Rebalancing on <2pp drift | 2pp no-trade band per holding |
+| LT flip-flop same day | Fully sold → no re-buy for 2 trading days; new buy → no same-day full exit (risk-forced exempt); blocked flip-flops logged to activity |
+| 4 ticks churned on same daily signal | Signal-date guard: repeat-signal intraday ticks only mark-to-market + risk checks (act only on >5pp drift/risk breach); max 1 rebalance per trading day |
+| Unbounded daily churn | Daily one-way turnover cap 30% of equity (risk/full exits and initial deployment exempt) |
+
+Diversified top-8 and the hard 25%/stock risk gate are unchanged.
+Skipped/blocked counts are returned as `execution_report` on every
+tick and shown at `/risk`. Replay of 2026-12-28 through the new rules
+(`.venv/bin/python test_live_rules.py`, copy account only):
+**35 orders / ₹128.20 costs / 24 tiny orders → 5 orders / ₹74.54 /
+0 tiny**, LT bought once and held, 8 final positions, ₹1,045 cash.
+Honest trade-off: rules can leave some cash idle and delay a genuine
+rotation by the cooldown — that is the price of not churning.
+
 **Broker adapter:** `broker.py` defines a `BrokerAdapter` interface.
 `DemoBroker` is implemented (demo money). `ZerodhaKiteAdapter` is a
 **hard-blocked stub** — not connected, no credentials, raises if used.
