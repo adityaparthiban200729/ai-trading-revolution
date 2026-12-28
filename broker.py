@@ -59,6 +59,22 @@ CIRCUIT_BLOCK_THRESHOLD = 0.10  # >10% move -> sells blocked that tick
 # (NIFTY50/F&O names have no fixed band, only a dynamic operating
 # range; blocking sells beyond 10% is a declared conservative model
 # of "stop may not fill", not an exchange rule.)
+#
+# --- Paired-rotation deferral (declared 2026-12-28 evening) ---
+# Simulation of the Tue 2026-12-29 expiry tick showed the queued
+# rotation (sell LT ~Rs 13k -> buy UltraTech ~Rs 10.1k) would
+# half-execute: expiry rule blocks the new buy after 14:00, the
+# full-exit sell still fills, ~Rs 13k sits idle in 7 holdings.
+# Rule: when a rotation's replacement NEW buy is blocked (expiry,
+# fundamentals filter with no passing replacement, circuit block,
+# re-buy cooldown), defer the paired full-exit sell to the next
+# trading day too and queue the whole rotation. Risk-gate-forced
+# sells (stop-loss/kill-switch/vol veto/cap breach) NEVER defer.
+# Capped so a stale target cannot defer forever (e.g. a quality
+# score that stays <35): after the cap the sell executes and the
+# cash-idle outcome is logged instead of hidden.
+PAIRED_ROTATION_DEFERRAL = True
+MAX_ROTATION_DEFERRALS = 3  # trading days, then sell executes
 
 
 def _business_days_between(start: date, end: date) -> int:
@@ -347,7 +363,11 @@ class DemoBroker(BrokerAdapter):
 
     # ---------- T+1 pending queue (no look-ahead) ----------
     def queue_rebalance(self, target_weights: dict, vols: dict,
-                        signal_date, reason: str) -> dict:
+                        signal_date, reason: str,
+                        blocked_replacement_buys: list | None = None,
+                        execute_on_or_after=None,
+                        deferred_rotation: bool = False,
+                        deferred_count: int = 0) -> dict:
         """Signals dated D execute only from the next trading day.
         Store the target; a later tick executes it at that day's
         prices. Latest signal wins (older pending is replaced)."""
@@ -356,6 +376,13 @@ class DemoBroker(BrokerAdapter):
                 "signal_date": _parse_date(signal_date).isoformat(),
                 "target_weights": target_weights, "vols": vols,
                 "reason": reason,
+                "blocked_replacement_buys":
+                    blocked_replacement_buys or [],
+                "execute_on_or_after": (
+                    _parse_date(execute_on_or_after).isoformat()
+                    if execute_on_or_after else None),
+                "deferred_rotation": deferred_rotation,
+                "deferred_count": deferred_count,
                 "queued_at": datetime.now(timezone.utc).isoformat()}
             self._log(f"Queued rebalance: signals "
                       f"{self.state['pending_rebalance']['signal_date']} "
@@ -366,25 +393,36 @@ class DemoBroker(BrokerAdapter):
     def execute_pending(self, prices: dict, trade_date,
                         trade_datetime=None) -> list[dict] | None:
         """Execute queued target if trade_date is a later trading day
-        than the signal date; else leave queued and return None."""
+        than the signal date (and not before a paired-rotation
+        deferral date); else leave queued and return None."""
         pending = self.state.get("pending_rebalance")
         if not pending:
             return None
         trade_date = _parse_date(trade_date)
-        if trade_date < next_trading_day(
-                _parse_date(pending["signal_date"])):
+        earliest = next_trading_day(_parse_date(pending["signal_date"]))
+        if pending.get("execute_on_or_after"):
+            earliest = max(earliest,
+                           _parse_date(pending["execute_on_or_after"]))
+        if trade_date < earliest:
             return None
         self.state["pending_rebalance"] = None
         return self.rebalance_to_weights(
             pending["target_weights"], prices, pending.get("vols", {}),
             reason=pending["reason"] + " [queued T+1 execution]",
             signal_date=pending["signal_date"], trade_date=trade_date,
-            trade_datetime=trade_datetime)
+            trade_datetime=trade_datetime,
+            blocked_replacement_buys=pending.get(
+                "blocked_replacement_buys"),
+            deferred_rotation=bool(pending.get("deferred_rotation")),
+            deferred_count=int(pending.get("deferred_count", 0)))
 
     def rebalance_to_weights(self, target_weights: dict, prices: dict,
                              vols: dict, reason: str,
                              signal_date=None, trade_date=None,
-                             trade_datetime=None) -> list[dict]:
+                             trade_datetime=None,
+                             blocked_replacement_buys: list | None = None,
+                             deferred_rotation: bool = False,
+                             deferred_count: int = 0) -> list[dict]:
         """Agent tick rebalance: risk-gated, sells first then buys.
 
         Live execution rules (see constants at top): minimum trade
@@ -393,8 +431,12 @@ class DemoBroker(BrokerAdapter):
         risk checks; at most one rebalance per trading day), and a
         30%-of-equity daily one-way turnover cap. Full exits and
         risk-gate-forced trades are exempt from size/band/cap rules.
-        Skipped/blocked trades are counted in last_execution_report
-        and blocked flip-flops are logged to activity.
+        Paired-rotation deferral: a blocked replacement new buy
+        (expiry / fundamentals with no passing replacement / circuit
+        / cooldown) defers its paired full-exit sell to the next
+        trading day and queues the whole rotation; risk-forced
+        sells never defer. Skipped/blocked/deferred trades are
+        counted in last_execution_report and logged to activity.
         """
         trade_date = _parse_date(trade_date) if trade_date else \
             datetime.now(IST).date()
@@ -422,9 +464,14 @@ class DemoBroker(BrokerAdapter):
             # timestamp outside 09:15-15:30 IST -> mark-to-market only.
             market_closed = (not is_trading_day(trade_date)) or (
                 status is not None and not status["in_session"])
-            mtm_only = (repeat_signal or already_today
-                        or lookahead_blocked or market_closed)
             hard_mtm = lookahead_blocked or market_closed
+            # A deferred rotation executing on its deferred date is
+            # not churn: repeat-signal / already-today guards (which
+            # it would otherwise trip, same signal date) do not
+            # demote it to mark-to-market. Hard guards still apply.
+            mtm_only = hard_mtm or (
+                not deferred_rotation
+                and (repeat_signal or already_today))
             deploying = self.state["cash"] > 0.5 * eq
             day_key = trade_date.isoformat()
             gross_today = float(ex["daily_gross_inr"].get(day_key, 0.0))
@@ -433,8 +480,17 @@ class DemoBroker(BrokerAdapter):
                        "signal_guard": 0, "turnover_cap": 0,
                        "flip_flop_cooldown": 0, "insufficient_cash": 0,
                        "circuit_block": 0, "expiry_no_new_buys": 0,
-                       "lookahead_block": 0, "market_closed": 0}
+                       "lookahead_block": 0, "market_closed": 0,
+                       "paired_rotation_deferred": 0}
             blocked = []
+            # Replacement new buys already known blocked before this
+            # tick (fundamentals filter, no passing replacement).
+            blocked_new_buys = [{
+                "ticker": b.get("ticker"),
+                "reason": b.get("reason", "fundamentals filter"),
+                "value": b.get("value"),
+            } for b in (blocked_replacement_buys or [])
+                if isinstance(b, dict) and b.get("ticker")]
             gap_moves = {}
             for t, px in prices.items():
                 prev = prev_prices.get(t)
@@ -518,12 +574,26 @@ class DemoBroker(BrokerAdapter):
                     skipped["lookahead_block" if lookahead_blocked
                             else "market_closed"] += 1
                     continue
+                if (new_position and abs(gap_moves.get(ticker, 0)) >
+                        CIRCUIT_BLOCK_THRESHOLD * 100):
+                    skipped["circuit_block"] += 1
+                    blocked.append(
+                        f"BUY {ticker} blocked: "
+                        f"{gap_moves[ticker]:+.1f}% since last tick "
+                        "(circuit-like move, new buy deferred)")
+                    blocked_new_buys.append({
+                        "ticker": ticker, "value": diff,
+                        "reason": "circuit block"})
+                    continue
                 if (expiry and new_position and price_time is not None
                         and price_time > EXPIRY_NO_NEW_BUYS_AFTER):
                     skipped["expiry_no_new_buys"] += 1
                     blocked.append(
                         f"BUY {ticker} blocked: NIFTY expiry day, no new "
                         "buys after 14:00 IST")
+                    blocked_new_buys.append({
+                        "ticker": ticker, "value": diff,
+                        "reason": "expiry no-new-buys after 14:00 IST"})
                     continue
                 if mtm_only and drift <= INTRADAY_DRIFT_BREACH:
                     skipped["signal_guard"] += 1
@@ -543,6 +613,9 @@ class DemoBroker(BrokerAdapter):
                         f"BUY {ticker} blocked: fully sold {sold}, "
                         f"{REBUY_COOLDOWN_TRADING_DAYS}-trading-day "
                         "re-buy cooldown")
+                    blocked_new_buys.append({
+                        "ticker": ticker, "value": diff,
+                        "reason": "re-buy cooldown"})
                     continue
                 buys.append({"ticker": ticker, "side": "BUY",
                              "value": diff, "drift": drift,
@@ -552,6 +625,66 @@ class DemoBroker(BrokerAdapter):
             sells.sort(key=lambda c: (not c["forced"], not c["full_exit"],
                                       -c["drift"]))
             buys.sort(key=lambda c: (not c["new_position"], -c["drift"]))
+
+            # Paired-rotation deferral: each blocked replacement new
+            # buy defers one paired non-forced full-exit sell (largest
+            # first) to the next trading day; the whole rotation is
+            # re-queued below. Risk-forced sells are never paired.
+            deferred_rotations = []
+            defer_until = None
+            if (PAIRED_ROTATION_DEFERRAL and blocked_new_buys
+                    and not hard_mtm):
+                if deferred_count >= MAX_ROTATION_DEFERRALS:
+                    blocked.append(
+                        f"Rotation deferral limit reached "
+                        f"({MAX_ROTATION_DEFERRALS} trading days): "
+                        "paired sell executes despite blocked "
+                        "replacement buy(s) "
+                        + ", ".join(b["ticker"]
+                                    for b in blocked_new_buys))
+                else:
+                    pairable = sorted(
+                        [c for c in sells
+                         if c["full_exit"] and not c["forced"]],
+                        key=lambda c: -c["value"])
+                    for blocked_buy in blocked_new_buys:
+                        if not pairable:
+                            break
+                        sell = pairable.pop(0)
+                        sells.remove(sell)
+                        defer_until = next_trading_day(trade_date)
+                        deferred_rotations.append({
+                            "sell_ticker": sell["ticker"],
+                            "sell_value_inr": round(sell["value"], 2),
+                            "buy_ticker": blocked_buy["ticker"],
+                            "buy_value_inr": (
+                                round(blocked_buy["value"], 2)
+                                if blocked_buy.get("value") else None),
+                            "buy_block_reason": blocked_buy["reason"],
+                            "deferred_until": defer_until.isoformat(),
+                        })
+                        skipped["paired_rotation_deferred"] += 1
+                        blocked.append(
+                            f"SELL {sell['ticker']} deferred to "
+                            f"{defer_until.isoformat()}: paired "
+                            f"rotation buy {blocked_buy['ticker']} "
+                            f"blocked ({blocked_buy['reason']}); "
+                            "whole rotation queued, no idle cash")
+                    if deferred_rotations:
+                        # Re-queue whole rotation (state set directly:
+                        # this method already holds the lock).
+                        self.state["pending_rebalance"] = {
+                            "signal_date": signal_date.isoformat(),
+                            "target_weights": target_weights,
+                            "vols": vols, "reason": reason,
+                            "blocked_replacement_buys":
+                                blocked_replacement_buys or [],
+                            "execute_on_or_after":
+                                defer_until.isoformat(),
+                            "deferred_rotation": True,
+                            "deferred_count": deferred_count + 1,
+                            "queued_at": datetime.now(
+                                timezone.utc).isoformat()}
 
             orders = []
             for cand in sells + buys:
@@ -620,6 +753,10 @@ class DemoBroker(BrokerAdapter):
                 "skipped": skipped,
                 "blocked_flip_flops": blocked,
                 "blocked": blocked,
+                "blocked_replacement_buys": blocked_new_buys,
+                "deferred_rotations": deferred_rotations,
+                "rotation_deferred_until": (
+                    defer_until.isoformat() if defer_until else None),
                 "daily_gross_turnover_inr": round(gross_today, 2),
                 "daily_oneway_turnover_pct_equity": round(
                     50 * gross_today / max(eq, 1.0), 2),
@@ -661,6 +798,13 @@ class DemoBroker(BrokerAdapter):
                                 "+ risk checks only; max 1 rebalance/day",
                 "daily_oneway_turnover_cap_pct_equity":
                     DAILY_TURNOVER_CAP * 100,
+                "paired_rotation_deferral":
+                    "blocked replacement new buy (expiry / "
+                    "fundamentals no passing replacement / circuit / "
+                    "cooldown) defers paired full-exit sell to next "
+                    "trading day, whole rotation queued; "
+                    "risk-forced sells never defer; max "
+                    f"{MAX_ROTATION_DEFERRALS} deferrals",
             },
             "indian_market_rules": {
                 "cost_model": self.cost_model,

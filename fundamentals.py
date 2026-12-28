@@ -280,6 +280,10 @@ def apply_quality_filter(chosen, ranked_candidates, current_holdings,
               if score(t) is not None
               and score(t) < REVIEW_HOLDING_BELOW]
     return {"chosen": kept, "blocked_new_buys": blocked,
+            # Slots left empty because every replacement also failed
+            # the filter: broker pairs these with full-exit sells and
+            # defers the rotation instead of half-executing it.
+            "unfilled_slots": max(0, len(chosen) - len(kept)),
             "holdings_review": review,
             "scores": {t: score(t) for t in
                        dict.fromkeys(list(chosen) + list(kept)

@@ -76,6 +76,7 @@ live-demo only — **not** backtest parameters, v4 OOS not rerun/tuned):
 | LT flip-flop same day | Fully sold → no re-buy for 2 trading days; new buy → no same-day full exit (risk-forced exempt); blocked flip-flops logged to activity |
 | 4 ticks churned on same daily signal | Signal-date guard: repeat-signal intraday ticks only mark-to-market + risk checks (act only on >5pp drift/risk breach); max 1 rebalance per trading day |
 | Unbounded daily churn | Daily one-way turnover cap 30% of equity (risk/full exits and initial deployment exempt) |
+| Paired rotation half-executes (simulated 2026-12-28 evening: queued sell LT ~₹13,012 → buy UltraTech ~₹10,142 would half-execute at the Tue expiry tick — expiry rule blocks the buy after 14:00, sell fills, ~₹12,983 idle cash in 7 holdings) | **Paired-rotation deferral**: when a replacement new buy is blocked (expiry / fundamentals filter with no passing replacement / circuit block / re-buy cooldown), the paired full-exit sell defers to the next trading day too and the whole rotation is re-queued (`execute_on_or_after`, logged in activity + `deferred_rotations` in the tick report). Risk-gate-forced sells (stop-loss/kill-switch/vol veto/cap breach) never defer. Capped at 3 deferrals so a stale target cannot loop forever |
 
 Diversified top-8 and the hard 25%/stock risk gate are unchanged.
 Skipped/blocked counts are returned as `execution_report` on every
@@ -83,6 +84,14 @@ tick and shown at `/risk`. Replay of 2026-12-28 through the new rules
 (`.venv/bin/python test_live_rules.py`, copy account only):
 **35 orders / ₹128.20 costs / 24 tiny orders → 5 orders / ₹74.54 /
 0 tiny**, LT bought once and held, 8 final positions, ₹1,045 cash.
+Paired-rotation test (`.venv/bin/python test_paired_rotation.py`,
+copy account only): Tue 2026-12-29 expiry tick **before** = 1 order
+(SELL LT ₹13,012), ₹12,983 idle cash, 7 holdings → **after** = 0
+orders, ₹0 idle, 8 holdings retained, rotation queued; Wed
+2026-12-30 both legs execute (SELL LT ₹13,012 + BUY UltraTech
+₹10,142, 8 holdings). Risk-forced (stop-loss) sell still executes
+on expiry day; fundamentals-blocked replacement also defers.
+
 Honest trade-off: rules can leave some cash idle and delay a genuine
 rotation by the cooldown — that is the price of not churning.
 (Replaying that day under the Indian cost stack below: 5 orders /

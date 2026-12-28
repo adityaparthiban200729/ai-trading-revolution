@@ -120,6 +120,7 @@ def agent_tick(broker: DemoBroker) -> dict:
     # block NEW buys with quality <35, flag holdings <25 for review.
     # Any failure here must not crash the tick -> no filter.
     fund_report = {"enabled": os.environ.get("FUNDAMENTALS_FILTER") != "0"}
+    blocked_replacements = []
     try:
         from data import TICKERS
         from fundamentals import apply_quality_filter, get_fundamentals
@@ -132,6 +133,9 @@ def agent_tick(broker: DemoBroker) -> dict:
                                             fund)
             chosen = filtered["chosen"]
             fund_report.update(filtered)
+            if filtered.get("unfilled_slots"):
+                blocked_replacements = filtered[
+                    "blocked_new_buys"][:filtered["unfilled_slots"]]
         for s in sig["signals"]:
             c = fund.get("companies", {}).get(
                 s["ticker"].replace(".NS", ""), {})
@@ -203,12 +207,14 @@ def agent_tick(broker: DemoBroker) -> dict:
             orders = broker.rebalance_to_weights(
                 weights, prices, vols, reason=reason,
                 signal_date=sig["as_of"], trade_date=trade_date,
-                trade_datetime=trade_dt)
+                trade_datetime=trade_dt,
+                blocked_replacement_buys=blocked_replacements)
         else:
             # Signal uses today's data: queue for next trading day and
             # mark-to-market only this tick (broker guard enforces).
-            queued = broker.queue_rebalance(weights, vols, sig["as_of"],
-                                            reason)
+            queued = broker.queue_rebalance(
+                weights, vols, sig["as_of"], reason,
+                blocked_replacement_buys=blocked_replacements)
             orders = broker.rebalance_to_weights(
                 {p["ticker"]: p["weight_pct"] / 100
                  for p in broker.positions()},
@@ -224,7 +230,9 @@ def agent_tick(broker: DemoBroker) -> dict:
         "target_weights": {t: round(w, 4) for t, w in weights.items()},
         "signal_date": sig["as_of"],
         "execution_date": trade_date.isoformat(),
-        "queued_for_next_trading_day": queued is not None,
+        "queued_for_next_trading_day": (
+            queued is not None
+            or broker.state.get("pending_rebalance") is not None),
         "is_trading_day": is_trading_day(trade_date),
         "orders_placed": orders,
         "execution_report": getattr(broker, "last_execution_report", None),
