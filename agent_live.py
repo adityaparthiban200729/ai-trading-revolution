@@ -116,6 +116,28 @@ def agent_tick(broker: DemoBroker) -> dict:
         chosen = current
     else:
         chosen = passing[:int(genome["top_k"])]
+    # Screener.in fundamentals overlay (live only, never backtest):
+    # block NEW buys with quality <35, flag holdings <25 for review.
+    # Any failure here must not crash the tick -> no filter.
+    fund_report = {"enabled": os.environ.get("FUNDAMENTALS_FILTER") != "0"}
+    try:
+        from data import TICKERS
+        from fundamentals import apply_quality_filter, get_fundamentals
+        fund = get_fundamentals(TICKERS)
+        fund_report.update({
+            "as_of": fund.get("as_of"), "source": fund.get("source"),
+            "warnings": fund.get("warnings", [])})
+        if fund_report["enabled"]:
+            filtered = apply_quality_filter(chosen, passing, current,
+                                            fund)
+            chosen = filtered["chosen"]
+            fund_report.update(filtered)
+        for s in sig["signals"]:
+            c = fund.get("companies", {}).get(
+                s["ticker"].replace(".NS", ""), {})
+            s["quality_score"] = c.get("score")
+    except Exception as exc:  # noqa: BLE001 - overlay never crashes tick
+        fund_report["error"] = f"{type(exc).__name__}: {exc}"
     vols = dict(zip(today["ticker"], today["vol_20"].fillna(0)))
     prices = dict(zip(today["ticker"], today["close"].astype(float)))
     prices.update(latest_prices)
@@ -206,6 +228,7 @@ def agent_tick(broker: DemoBroker) -> dict:
         "is_trading_day": is_trading_day(trade_date),
         "orders_placed": orders,
         "execution_report": getattr(broker, "last_execution_report", None),
+        "fundamentals": fund_report,
         "account": broker.account(),
         "positions": broker.positions(),
         "top_signals": sig["signals"][:10],

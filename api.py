@@ -100,6 +100,21 @@ def evolution():
             "current_genome": load_genome()}
 
 
+@app.get("/fundamentals", dependencies=[Depends(require_api_key)])
+def fundamentals():
+    """Cached Screener.in fundamentals + quality scores (live overlay).
+
+    Cache-only: never fetches in-request. Refresh happens on agent
+    ticks when the cache is >7 days old (or `python fundamentals.py`).
+    """
+    from fundamentals import load_cache
+    cache = load_cache()
+    if not cache:
+        return {"as_of": None, "companies": {},
+                "note": "no cache yet — run python fundamentals.py"}
+    return cache
+
+
 @app.get("/market-status")
 def market_status_now():
     from datetime import datetime

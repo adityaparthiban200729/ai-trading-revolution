@@ -119,6 +119,38 @@ honest price of no look-ahead, and it will sometimes miss a move.
 Expiry/circuit guards can block a genuine exit for a tick; the risk
 gate still forces exits on later ticks once the move settles.
 
+### Screener.in fundamentals overlay (added 2026-12-28)
+
+The price model never asked whether a company is actually good.
+`fundamentals.py` fetches each universe stock's screener.in
+consolidated page (market cap, PE, book value, dividend yield, ROCE,
+ROE, 3y/TTM sales & profit growth, borrowings/reserves → D/E,
+promoter holding), politely (1 req/2s, 7-day cache in
+`fundamentals_cache.json`, no login) and computes a declared
+0–100 quality score: ROCE 25 + ROE 20 + profit growth 15 + sales
+growth 10 + low debt 15 (bank/NBFC balance sheets neutral) + PE vs
+universe median 15; missing data scores 40% of that component.
+
+**Honesty:** Screener is a *current snapshot*, not point-in-time
+history. Backfilling today's PE/ROE into past years would be
+look-ahead, so this is a **live overlay only** — never in the v4
+backtest/OOS, which was not rerun or retuned. Declared live rules:
+new buys scoring **<35 are blocked** (replaced by next ranked
+candidate), holdings **<25 are flagged for review** (never
+force-sold; exits belong to the risk gate), missing/blocked data
+means no filter for that name and the tick never crashes.
+`FUNDAMENTALS_FILTER=0` disables; `FUNDAMENTALS_FETCH=0` is
+cache-only. Scores appear in every tick report (`fundamentals`)
+and at `GET /fundamentals`.
+
+First fetch 2026-12-28: all 20 names, no warnings, universe PE
+median 24.2. Scores ranged INFY 87.6 / TCS 87.2 down to RELIANCE
+57.7 / KOTAKBANK 57.0 — i.e. **nothing in this blue-chip universe
+currently trips the <35 block**; it is a guardrail against weak
+fundamentals entering, not an active signal. Bank D/E and a few
+promoter holdings (ITC/L&T have no promoter) parse as missing and
+score neutrally. Tests: `.venv/bin/python test_fundamentals.py`.
+
 **Broker adapter:** `broker.py` defines a `BrokerAdapter` interface.
 `DemoBroker` is implemented (demo money). `ZerodhaKiteAdapter` is a
 **hard-blocked stub** — not connected, no credentials, raises if used.
@@ -207,6 +239,7 @@ paper_trade.py  Backtest paper simulator (ledger, costs, equity)
 broker.py       Broker interface + live DEMO broker + Zerodha stub (blocked)
 india_costs.py  Real Indian delivery cost stack (STT/stamp/txn/SEBI/GST/DP)
 market_calendar.py  NSE holidays 2026-27, session + Tuesday expiry guards
+fundamentals.py Screener.in quality score overlay (live only, no look-ahead)
 agent_live.py   Latest signals + live demo agent tick
 api.py          FastAPI service + live dashboard (demo money only)
 memory.py       Agent memory: every decision + outcome
