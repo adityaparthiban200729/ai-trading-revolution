@@ -3,8 +3,11 @@
 The demo broker is a real running account against DEMO money:
 state (cash, positions, orders, activity, equity history) persists
 to `demo_account.json`, orders fill at the latest available price
-with the same 15 bps/side cost as the backtest, and every order
-passes through the hard RiskGate before filling.
+with the real Indian delivery cost stack (india_costs.py; flat
+15 bps/side kept behind a config flag), inside NSE session/calendar
+guards (market_calendar.py), and every order passes through the
+hard RiskGate before filling. The v4 backtest keeps its declared
+15 bps/side and is not rerun with these live-only rules.
 
 A real broker (e.g. Zerodha Kite) can implement the same interface
 later — the stub below is deliberately NOT connected: no credentials,
@@ -20,6 +23,11 @@ import threading
 from abc import ABC, abstractmethod
 from datetime import date, datetime, timedelta, timezone
 
+from india_costs import buy_cost_fraction, order_cost
+from market_calendar import (EXPIRY_NO_NEW_BUYS_AFTER, IST, is_expiry_day,
+                             is_trading_day, market_status,
+                             next_trading_day, to_ist,
+                             trading_days_between)
 from risk import RiskGate
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -41,18 +49,21 @@ DAILY_TURNOVER_CAP = 0.30        # one-way turnover (gross/2) <= 30% equity/day
 # Full exits and risk-gate-forced trades are exempt from min-size/band/
 # turnover rules. Initial deployment from mostly-cash is exempt from
 # the turnover cap (otherwise the first portfolio could never form).
+#
+# --- Indian-market realism (declared 2026-12-28, live demo only) ---
+# Source: Indian-market deep-research report 2026-12-28 (costs sec.3,
+# sessions/circuits sec.1, agent lessons sec.8). NOT backtest params.
+GAP_SLIPPAGE_THRESHOLD = 0.05   # >5% move since last tick -> slippage
+GAP_SLIPPAGE_BPS = 10.0         # adverse 10 bps on fills after a gap
+CIRCUIT_BLOCK_THRESHOLD = 0.10  # >10% move -> sells blocked that tick
+# (NIFTY50/F&O names have no fixed band, only a dynamic operating
+# range; blocking sells beyond 10% is a declared conservative model
+# of "stop may not fill", not an exchange rule.)
 
 
 def _business_days_between(start: date, end: date) -> int:
-    """Trading-day approximation: weekdays strictly after start, to end."""
-    if end <= start:
-        return 0
-    days, cur = 0, start
-    while cur < end:
-        cur += timedelta(days=1)
-        if cur.weekday() < 5:
-            days += 1
-    return days
+    """NSE trading days (weekends + holidays excluded)."""
+    return trading_days_between(start, end)
 
 
 def _parse_date(value) -> date:
@@ -97,7 +108,10 @@ class ZerodhaKiteAdapter(BrokerAdapter):
 class DemoBroker(BrokerAdapter):
     """Live demo-money account, persisted to disk, risk-gated."""
 
-    def __init__(self, state_file: str = STATE_FILE):
+    def __init__(self, state_file: str = STATE_FILE,
+                 cost_model: str = "india_delivery"):
+        # cost_model: "india_delivery" (real stack) | "flat15" (legacy)
+        self.cost_model = cost_model
         self.state_file = state_file
         self._lock = threading.Lock()
         self.gate = RiskGate()
@@ -110,6 +124,8 @@ class DemoBroker(BrokerAdapter):
             with open(self.state_file) as f:
                 state = json.load(f)
             state.setdefault("execution", self._fresh_execution())
+            state["execution"].setdefault("dp_charged", {})
+            state.setdefault("pending_rebalance", None)
             return state
         return self._fresh()
 
@@ -122,6 +138,7 @@ class DemoBroker(BrokerAdapter):
             "sold_full": {},       # ticker -> ISO date of full exit
             "bought_new": {},      # ticker -> ISO date of new position
             "daily_gross_inr": {},  # ISO date -> gross traded value
+            "dp_charged": {},       # ISO date -> [tickers DP-charged]
         }
 
     @staticmethod
@@ -141,6 +158,7 @@ class DemoBroker(BrokerAdapter):
             "ticks": 0,
             "execution": DemoBroker._fresh_execution(),
             "last_execution_report": None,
+            "pending_rebalance": None,
         }
 
     def _save(self):
@@ -227,15 +245,27 @@ class DemoBroker(BrokerAdapter):
 
     # ---------- trading ----------
     def place_order(self, ticker: str, side: str, quantity: float,
-                    price: float, reason: str = "manual") -> dict:
+                    price: float, reason: str = "manual",
+                    trade_date=None) -> dict:
         """Single paper order through the risk gate. Demo money only."""
         side = side.upper()
         if side not in ("BUY", "SELL") or quantity <= 0 or price <= 0:
             raise ValueError("side must be BUY/SELL, qty and price > 0")
         with self._lock:
-            return self._fill(ticker, side, quantity, price, reason)
+            return self._fill(ticker, side, quantity, price, reason,
+                              trade_date=trade_date)
 
-    def _fill(self, ticker, side, quantity, price, reason) -> dict:
+    def _cost(self, ticker, side, value, trade_date) -> dict:
+        ex = self.state.setdefault("execution", self._fresh_execution())
+        charged = ex.setdefault("dp_charged", {}).get(
+            trade_date.isoformat(), [])
+        return order_cost(value, side, self.cost_model,
+                          dp_already_charged=ticker in charged)
+
+    def _fill(self, ticker, side, quantity, price, reason,
+              trade_date=None, slippage_bps: float = 0.0) -> dict:
+        trade_date = _parse_date(trade_date) if trade_date else \
+            datetime.now(IST).date()
         eq = self.equity({**self.state["last_prices"], ticker: price})
         pos = self.state["positions"].get(ticker, {"qty": 0.0,
                                                     "avg_price": price})
@@ -250,14 +280,18 @@ class DemoBroker(BrokerAdapter):
                 self._save()
                 return order
             max_qty = allowed[ticker] * eq / price - pos["qty"]
-            quantity = min(quantity, max(max_qty, 0.0),
-                           self.state["cash"] / (price * (1 + COST_BPS / 1e4)))
+            quantity = min(
+                quantity, max(max_qty, 0.0),
+                self.state["cash"]
+                / (price * (1 + buy_cost_fraction(self.cost_model))))
             if quantity <= 1e-9:
                 order = self._record(ticker, side, 0, price,
                                      "REJECTED_NO_CASH_OR_CAP", reason)
                 self._save()
                 return order
-            cost = quantity * price * COST_BPS / 1e4
+            breakdown = self._cost(ticker, side, quantity * price,
+                                   trade_date)
+            cost = breakdown["total"]
             new_qty = pos["qty"] + quantity
             avg = (pos["qty"] * pos["avg_price"] + quantity * price) / new_qty
             self.state["positions"][ticker] = {"qty": new_qty,
@@ -270,7 +304,14 @@ class DemoBroker(BrokerAdapter):
                                      "REJECTED_NO_POSITION", reason)
                 self._save()
                 return order
-            cost = quantity * price * COST_BPS / 1e4
+            breakdown = self._cost(ticker, side, quantity * price,
+                                   trade_date)
+            cost = breakdown["total"]
+            if breakdown.get("dp_charge"):
+                ex = self.state.setdefault("execution",
+                                           self._fresh_execution())
+                ex.setdefault("dp_charged", {}).setdefault(
+                    trade_date.isoformat(), []).append(ticker)
             self.state["cash"] += quantity * price - cost
             remaining = pos["qty"] - quantity
             if remaining <= 1e-9:
@@ -279,28 +320,71 @@ class DemoBroker(BrokerAdapter):
                 self.state["positions"][ticker] = {
                     "qty": remaining, "avg_price": pos["avg_price"]}
         order = self._record(ticker, side, quantity, price, "FILLED",
-                             reason)
+                             reason, cost_breakdown=breakdown,
+                             slippage_bps=slippage_bps)
         self._log(f"{side} {quantity:.2f} {ticker} @ Rs {price:,.2f} "
                   f"({reason})")
         self._save()
         return order
 
-    def _record(self, ticker, side, quantity, price, status, reason):
+    def _record(self, ticker, side, quantity, price, status, reason,
+                cost_breakdown=None, slippage_bps: float = 0.0):
+        if cost_breakdown is None:
+            cost_breakdown = {"model": self.cost_model, "total": 0.0}
         order = {
             "id": len(self.state["orders"]) + 1,
             "ts": datetime.now(timezone.utc).isoformat(),
             "ticker": ticker, "side": side,
             "quantity": round(quantity, 4), "price": round(price, 2),
             "value_inr": round(quantity * price, 2),
-            "cost_inr": round(quantity * price * COST_BPS / 1e4, 2),
+            "cost_inr": round(cost_breakdown["total"], 2),
+            "cost_breakdown": cost_breakdown,
+            "slippage_bps": slippage_bps,
             "status": status, "reason": reason, "mode": "DEMO",
         }
         self.state["orders"].append(order)
         return order
 
+    # ---------- T+1 pending queue (no look-ahead) ----------
+    def queue_rebalance(self, target_weights: dict, vols: dict,
+                        signal_date, reason: str) -> dict:
+        """Signals dated D execute only from the next trading day.
+        Store the target; a later tick executes it at that day's
+        prices. Latest signal wins (older pending is replaced)."""
+        with self._lock:
+            self.state["pending_rebalance"] = {
+                "signal_date": _parse_date(signal_date).isoformat(),
+                "target_weights": target_weights, "vols": vols,
+                "reason": reason,
+                "queued_at": datetime.now(timezone.utc).isoformat()}
+            self._log(f"Queued rebalance: signals "
+                      f"{self.state['pending_rebalance']['signal_date']} "
+                      "execute next trading day (no look-ahead)")
+            self._save()
+            return self.state["pending_rebalance"]
+
+    def execute_pending(self, prices: dict, trade_date,
+                        trade_datetime=None) -> list[dict] | None:
+        """Execute queued target if trade_date is a later trading day
+        than the signal date; else leave queued and return None."""
+        pending = self.state.get("pending_rebalance")
+        if not pending:
+            return None
+        trade_date = _parse_date(trade_date)
+        if trade_date < next_trading_day(
+                _parse_date(pending["signal_date"])):
+            return None
+        self.state["pending_rebalance"] = None
+        return self.rebalance_to_weights(
+            pending["target_weights"], prices, pending.get("vols", {}),
+            reason=pending["reason"] + " [queued T+1 execution]",
+            signal_date=pending["signal_date"], trade_date=trade_date,
+            trade_datetime=trade_datetime)
+
     def rebalance_to_weights(self, target_weights: dict, prices: dict,
                              vols: dict, reason: str,
-                             signal_date=None, trade_date=None) -> list[dict]:
+                             signal_date=None, trade_date=None,
+                             trade_datetime=None) -> list[dict]:
         """Agent tick rebalance: risk-gated, sells first then buys.
 
         Live execution rules (see constants at top): minimum trade
@@ -313,9 +397,14 @@ class DemoBroker(BrokerAdapter):
         and blocked flip-flops are logged to activity.
         """
         trade_date = _parse_date(trade_date) if trade_date else \
-            datetime.now(timezone.utc).date()
+            datetime.now(IST).date()
         signal_date = _parse_date(signal_date) if signal_date else trade_date
+        # Session guard uses the PRICE timestamp when supplied.
+        status = market_status(trade_datetime) if trade_datetime else None
+        expiry = is_expiry_day(trade_date)
+        price_time = to_ist(trade_datetime).time() if trade_datetime else None
         with self._lock:
+            prev_prices = dict(self.state["last_prices"])
             self.state["last_prices"].update(prices)
             eq = self.equity(prices)
             self.gate.update_equity(eq, "demo")
@@ -327,15 +416,32 @@ class DemoBroker(BrokerAdapter):
                 ex.get("last_rebalance_signal_date") == signal_date.isoformat())
             already_today = (
                 ex.get("last_rebalance_date") == trade_date.isoformat())
-            mtm_only = repeat_signal or already_today
+            # No look-ahead: signals dated D trade from next trading day.
+            lookahead_blocked = trade_date < next_trading_day(signal_date)
+            # Calendar/session guard: holiday, weekend, or price
+            # timestamp outside 09:15-15:30 IST -> mark-to-market only.
+            market_closed = (not is_trading_day(trade_date)) or (
+                status is not None and not status["in_session"])
+            mtm_only = (repeat_signal or already_today
+                        or lookahead_blocked or market_closed)
+            hard_mtm = lookahead_blocked or market_closed
             deploying = self.state["cash"] > 0.5 * eq
             day_key = trade_date.isoformat()
             gross_today = float(ex["daily_gross_inr"].get(day_key, 0.0))
             cap_gross = 2 * DAILY_TURNOVER_CAP * eq  # one-way cap, gross terms
             skipped = {"min_trade": 0, "no_trade_band": 0,
                        "signal_guard": 0, "turnover_cap": 0,
-                       "flip_flop_cooldown": 0, "insufficient_cash": 0}
+                       "flip_flop_cooldown": 0, "insufficient_cash": 0,
+                       "circuit_block": 0, "expiry_no_new_buys": 0,
+                       "lookahead_block": 0, "market_closed": 0}
             blocked = []
+            gap_moves = {}
+            for t, px in prices.items():
+                prev = prev_prices.get(t)
+                if prev and px:
+                    move = px / prev - 1
+                    if abs(move) > GAP_SLIPPAGE_THRESHOLD:
+                        gap_moves[t] = round(move * 100, 2)
 
             def risk_forced(ticker):
                 # Gate removed a targeted name, halted, cap breach, or
@@ -367,6 +473,17 @@ class DemoBroker(BrokerAdapter):
                 full_exit = weights.get(ticker, 0.0) <= 0
                 forced = risk_forced(ticker)
                 drift = abs(diff) / max(eq, 1.0)
+                if hard_mtm:
+                    skipped["lookahead_block" if lookahead_blocked
+                            else "market_closed"] += 1
+                    continue
+                if abs(gap_moves.get(ticker, 0)) > \
+                        CIRCUIT_BLOCK_THRESHOLD * 100:
+                    skipped["circuit_block"] += 1
+                    blocked.append(
+                        f"SELL {ticker} blocked: {gap_moves[ticker]:+.1f}% "
+                        "since last tick (circuit-like, stop may not fill)")
+                    continue
                 if mtm_only and not forced and drift <= INTRADAY_DRIFT_BREACH:
                     skipped["signal_guard"] += 1
                     continue
@@ -397,6 +514,17 @@ class DemoBroker(BrokerAdapter):
                     continue
                 new_position = cur_value <= 0
                 drift = abs(diff) / max(eq, 1.0)
+                if hard_mtm:
+                    skipped["lookahead_block" if lookahead_blocked
+                            else "market_closed"] += 1
+                    continue
+                if (expiry and new_position and price_time is not None
+                        and price_time > EXPIRY_NO_NEW_BUYS_AFTER):
+                    skipped["expiry_no_new_buys"] += 1
+                    blocked.append(
+                        f"BUY {ticker} blocked: NIFTY expiry day, no new "
+                        "buys after 14:00 IST")
+                    continue
                 if mtm_only and drift <= INTRADAY_DRIFT_BREACH:
                     skipped["signal_guard"] += 1
                     continue
@@ -430,7 +558,8 @@ class DemoBroker(BrokerAdapter):
                 ticker, price = cand["ticker"], prices[cand["ticker"]]
                 value = cand["value"]
                 if cand["side"] == "BUY":
-                    affordable = self.state["cash"] / (1 + COST_BPS / 1e4)
+                    affordable = self.state["cash"] / (
+                        1 + buy_cost_fraction(self.cost_model))
                     if affordable < min_trade and not cand["forced"]:
                         skipped["insufficient_cash"] += 1
                         continue
@@ -441,8 +570,15 @@ class DemoBroker(BrokerAdapter):
                     continue
                 pre_qty = self.state["positions"].get(
                     ticker, {"qty": 0.0})["qty"]
-                order = self._fill(ticker, cand["side"], value / price,
-                                   price, reason)
+                # Gap slippage: adverse fill after a >5% move.
+                slip_bps = GAP_SLIPPAGE_BPS if ticker in gap_moves else 0.0
+                fill_price = price * (1 + slip_bps / 1e4
+                                      if cand["side"] == "BUY"
+                                      else 1 - slip_bps / 1e4)
+                order = self._fill(ticker, cand["side"], value / fill_price,
+                                   fill_price, reason,
+                                   trade_date=trade_date,
+                                   slippage_bps=slip_bps)
                 orders.append(order)
                 if order["status"] != "FILLED":
                     continue
@@ -459,16 +595,31 @@ class DemoBroker(BrokerAdapter):
                 ex["last_rebalance_date"] = day_key
                 ex["last_rebalance_signal_date"] = signal_date.isoformat()
             for msg in blocked:
-                self._log("Flip-flop cooldown: " + msg)
+                self._log("Execution guard: " + msg)
+            if lookahead_blocked:
+                self._log(f"No look-ahead: signals {signal_date} cannot "
+                          f"trade on {trade_date}; earliest "
+                          f"{next_trading_day(signal_date)}")
+            if market_closed:
+                self._log(f"Market closed guard: "
+                          f"{status['reason'] if status else trade_date} "
+                          "- mark-to-market only, no orders")
             report = {
                 "signal_date": signal_date.isoformat(),
                 "trade_date": day_key,
                 "mode": "mark_to_market_only" if mtm_only else "rebalance",
+                "market_status": status,
+                "expiry_day": expiry,
+                "lookahead_blocked": lookahead_blocked,
+                "market_closed": market_closed,
+                "gap_moves_pct": gap_moves,
+                "cost_model": self.cost_model,
                 "min_trade_inr": round(min_trade, 2),
                 "orders_placed": len([o for o in orders
                                       if o["status"] == "FILLED"]),
                 "skipped": skipped,
                 "blocked_flip_flops": blocked,
+                "blocked": blocked,
                 "daily_gross_turnover_inr": round(gross_today, 2),
                 "daily_oneway_turnover_pct_equity": round(
                     50 * gross_today / max(eq, 1.0), 2),
@@ -511,6 +662,23 @@ class DemoBroker(BrokerAdapter):
                 "daily_oneway_turnover_cap_pct_equity":
                     DAILY_TURNOVER_CAP * 100,
             },
+            "indian_market_rules": {
+                "cost_model": self.cost_model,
+                "delivery_stack": "STT 0.1% both sides, stamp 0.015% buy, "
+                                  "NSE txn 0.00307%, SEBI Rs10/cr, GST 18% "
+                                  "on brokerage+txn+SEBI, brokerage Rs0, "
+                                  "DP Rs15.34/scrip/day on sells; "
+                                  "Rs1L round trip = Rs237.82",
+                "session": "09:15-15:30 IST Mon-Fri ex NSE holidays; "
+                           "outside = mark-to-market only",
+                "expiry": "NIFTY Tuesday (prev trading day if holiday); "
+                          "no new buys after 14:00 IST on expiry day",
+                "gap_circuit": ">5% since last tick = 10bps adverse "
+                               "slippage; >10% = sells blocked that tick",
+                "no_lookahead": "signals dated D execute from next "
+                                "trading day (queued T+1)",
+            },
+            "pending_rebalance": self.state.get("pending_rebalance"),
             "last_execution_report": self.state.get("last_execution_report"),
             "real_broker": "NOT CONNECTED (hard-blocked stub)",
         }

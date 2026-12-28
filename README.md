@@ -85,6 +85,39 @@ tick and shown at `/risk`. Replay of 2026-12-28 through the new rules
 0 tiny**, LT bought once and held, 8 final positions, ₹1,045 cash.
 Honest trade-off: rules can leave some cash idle and delay a genuine
 rotation by the cooldown — that is the price of not churning.
+(Replaying that day under the Indian cost stack below: 5 orders /
+₹85.87 — DP charges make small sells dearer than flat 15 bps did.)
+
+### Indian-market realism (added 2026-12-28)
+
+From the Indian-market deep-research report (2026-12-28; Zerodha
+charges verified live at https://zerodha.com/charges; NSE holiday
+circulars 172/2025 + 212/2025 for 2026 and 173/2026 + 179/2026 for
+2027). Live-demo only — the v4 backtest keeps its declared flat
+15 bps/side and was **not** rerun or retuned with any of this.
+
+| Indian-market lesson | Implementation |
+|---|---|
+| Delivery costs are tax-dominated, not flat 15 bps | Real stack in `india_costs.py`: STT 0.1% both sides, stamp 0.015% buy, NSE txn 0.00307%, SEBI ₹10/crore, GST 18% on brokerage+txn+SEBI, brokerage ₹0, DP ₹15.34/scrip/day on sells (once per ticker per day). ₹1L round trip = **₹237.82** (buy ₹118.74 + sell ₹119.08). `DEMO_COST_MODEL=flat15` keeps the old model for comparison |
+| Market has a clock and a calendar | `market_calendar.py`: NSE holidays 2026–2027 hardcoded with sources, session 09:15–15:30 IST. A tick whose **price timestamp** is on a holiday/weekend or outside the session is mark-to-market only — no orders. (Price timestamp, not run time, so a post-close run valuing at the 15:30 close still models a close fill; stale weekend prices can never trade.) Muhurat sessions not modelled — agent sits them out |
+| NIFTY expiry is Tuesday; late expiry flow is large-player hedging | Expiry-day flag in every tick report (shifts to previous trading day if Tuesday is a holiday); declared rule: **no new buys after 14:00 IST on expiry day** |
+| Gaps and circuits: stops may not fill | Declared thresholds vs last tick price: move >5% → fills take 10 bps adverse slippage; move >10% → sells of that name blocked that tick and logged. (NIFTY 50 names have no fixed band, only a dynamic operating range — this is a conservative model, not an exchange rule) |
+| Decision at bar *t* executes at *t+1*, never at *t* close | No-look-ahead guard: signals dated D cannot trade before the next trading day. Same-day signals are **queued** (`pending_rebalance`) and executed by a later tick at that day's prices; signal date vs execution date logged in every report |
+
+Tests (`.venv/bin/python test_india_realism.py`, copy accounts only):
+₹1L round trip ₹237.82 vs flat15 ₹300; DP charged once per scrip per
+day; holiday and after-hours ticks place 0 orders; expiry-after-14:00
+new buy blocked; −12% move blocks the sell; +6.7% gap fill slips
+₹1600 → ₹1601.60; same-day signal blocked, queued target executes
+next trading day. Real `demo_account.json` untouched by tests.
+
+Honest trade-offs: real costs are *lower* than flat 15 bps on large
+delivery orders but *higher* on small sells (DP ₹15.34 flat), so
+tiny exits are punished more — by design. The T+1 queue means the
+agent always trades one day behind its freshest signal; that is the
+honest price of no look-ahead, and it will sometimes miss a move.
+Expiry/circuit guards can block a genuine exit for a tick; the risk
+gate still forces exits on later ticks once the move settles.
 
 **Broker adapter:** `broker.py` defines a `BrokerAdapter` interface.
 `DemoBroker` is implemented (demo money). `ZerodhaKiteAdapter` is a
@@ -172,6 +205,8 @@ evolution.py    Genetic algorithm, robust fitness, champion hysteresis
 risk.py         Hard risk gate with veto power (non-evolvable)
 paper_trade.py  Backtest paper simulator (ledger, costs, equity)
 broker.py       Broker interface + live DEMO broker + Zerodha stub (blocked)
+india_costs.py  Real Indian delivery cost stack (STT/stamp/txn/SEBI/GST/DP)
+market_calendar.py  NSE holidays 2026-27, session + Tuesday expiry guards
 agent_live.py   Latest signals + live demo agent tick
 api.py          FastAPI service + live dashboard (demo money only)
 memory.py       Agent memory: every decision + outcome
@@ -190,8 +225,10 @@ main.py         Validation -> evolution -> OOS -> outputs
 ## Honest limitations
 
 - Survivorship bias (today's constituents applied to history).
-- Close-price fills; no intraday slippage/liquidity beyond 15 bps.
-- No taxes/STT/brokerage slabs beyond flat cost.
+- Backtest: close-price fills, flat 15 bps/side, no STT/DP slabs.
+  Live demo now uses the real delivery stack + calendar/gap/T+1
+  guards (above); backtest and live costs therefore differ, on
+  purpose, until a future version revalidates with real costs.
 - 70 v4 + 55 v3 validation configs on shared folds → winner's score biased up;
   deflated Sharpe reported for exactly this reason.
 - Market prediction is genuinely hard; expect stretches of losing to

@@ -74,8 +74,8 @@ def replay() -> dict:
             weights = {t: p["qty"] * prices[t] / equity
                        for t, p in sim_pos.items()}
             placed = broker.rebalance_to_weights(
-                weights, dict(prices), {}, reason="replay 2026-12-28",
-                signal_date=DAY, trade_date=DAY)
+                weights, dict(prices), {}, reason="replay 2026-12-28 (signals 2026-12-24)",
+                signal_date="2026-12-24", trade_date=DAY)
             reports.append({
                 "tick_orders": len([o for o in placed
                                     if o["status"] == "FILLED"]),

@@ -15,6 +15,7 @@ import pandas as pd
 
 from backtest import _predict, _weights
 from broker import DemoBroker
+from market_calendar import IST, is_trading_day, next_trading_day
 from data import latest_intraday_prices, load_data
 from evolution import DEFAULT_GENOME
 from features import FEATURE_SETS, build_features
@@ -154,12 +155,44 @@ def agent_tick(broker: DemoBroker) -> dict:
             weights = {t: w * scale for t, w in weights.items()
                        if w * scale > 1e-9}
     broker.state["last_signals"] = sig["signals"]
-    orders = broker.rebalance_to_weights(
-        weights, prices, vols,
-        reason=(f"agent tick, signals as of {sig['as_of']}, "
-                f"prices as of {price_as_of or sig['as_of']}"),
-        signal_date=sig["as_of"],
-        trade_date=str(price_as_of or sig["as_of"])[:10])
+    # Price timestamp drives the session/expiry guards (IST). Daily
+    # fallback prices are stamped at the 15:30 close they represent.
+    from datetime import datetime, time as dtime
+    if intraday and price_as_of:
+        trade_dt = price_as_of if isinstance(price_as_of, datetime) \
+            else datetime.fromisoformat(str(price_as_of))
+        if trade_dt.tzinfo is None:
+            trade_dt = trade_dt.replace(tzinfo=IST)
+    else:
+        trade_dt = datetime.combine(
+            datetime.fromisoformat(str(price_as_of or sig["as_of"])[:10]).date(),
+            dtime(15, 30), tzinfo=IST)
+    trade_date = trade_dt.date()
+    signal_date = datetime.fromisoformat(sig["as_of"][:10]).date()
+    reason = (f"agent tick, signals as of {sig['as_of']}, "
+              f"prices as of {price_as_of or sig['as_of']}")
+    # 1) Execute yesterday's queued target first (T+1, no look-ahead).
+    orders = broker.execute_pending(prices, trade_date,
+                                    trade_datetime=trade_dt)
+    queued = None
+    if orders is None:
+        if trade_date >= next_trading_day(signal_date):
+            # Signal is at least one trading day old: trade it now.
+            orders = broker.rebalance_to_weights(
+                weights, prices, vols, reason=reason,
+                signal_date=sig["as_of"], trade_date=trade_date,
+                trade_datetime=trade_dt)
+        else:
+            # Signal uses today's data: queue for next trading day and
+            # mark-to-market only this tick (broker guard enforces).
+            queued = broker.queue_rebalance(weights, vols, sig["as_of"],
+                                            reason)
+            orders = broker.rebalance_to_weights(
+                {p["ticker"]: p["weight_pct"] / 100
+                 for p in broker.positions()},
+                prices, vols, reason=reason + " [MTM, signal queued T+1]",
+                signal_date=sig["as_of"], trade_date=trade_date,
+                trade_datetime=trade_dt)
     return {
         "as_of": sig["as_of"], "data_source": sig["data_source"],
         "price_as_of": price_as_of,
@@ -167,6 +200,10 @@ def agent_tick(broker: DemoBroker) -> dict:
                          if intraday else
                          "yfinance daily latest (intraday stale/unavailable)"),
         "target_weights": {t: round(w, 4) for t, w in weights.items()},
+        "signal_date": sig["as_of"],
+        "execution_date": trade_date.isoformat(),
+        "queued_for_next_trading_day": queued is not None,
+        "is_trading_day": is_trading_day(trade_date),
         "orders_placed": orders,
         "execution_report": getattr(broker, "last_execution_report", None),
         "account": broker.account(),

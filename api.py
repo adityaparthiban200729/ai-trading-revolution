@@ -25,8 +25,10 @@ from broker import DemoBroker
 HERE = os.path.dirname(os.path.abspath(__file__))
 # DEMO_STATE_FILE lets tests run the API on a COPY of the demo account
 # without touching the real demo_account.json.
-broker = DemoBroker(os.environ.get(
-    "DEMO_STATE_FILE", os.path.join(HERE, "demo_account.json")))
+broker = DemoBroker(
+    os.environ.get("DEMO_STATE_FILE",
+                   os.path.join(HERE, "demo_account.json")),
+    cost_model=os.environ.get("DEMO_COST_MODEL", "india_delivery"))
 
 app = FastAPI(
     title="AI Trading Revolution — Demo Agent API",
@@ -96,6 +98,14 @@ def metrics():
 def evolution():
     return {"champion_history": _load_json("champion_history.json"),
             "current_genome": load_genome()}
+
+
+@app.get("/market-status")
+def market_status_now():
+    from datetime import datetime
+
+    from market_calendar import IST, market_status
+    return market_status(datetime.now(IST))
 
 
 @app.get("/risk", dependencies=[Depends(require_api_key)])
