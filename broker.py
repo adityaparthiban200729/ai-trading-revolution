@@ -67,7 +67,11 @@ CIRCUIT_BLOCK_THRESHOLD = 0.10  # >10% move -> sells blocked that tick
 # full-exit sell still fills, ~Rs 13k sits idle in 7 holdings.
 # Rule: when a rotation's replacement NEW buy is blocked (expiry,
 # fundamentals filter with no passing replacement, circuit block,
-# re-buy cooldown), defer the paired full-exit sell to the next
+# re-buy cooldown, or — added 2026-12-29 — the daily turnover cap:
+# simulation of the Wed 2026-12-30 queued 3-name rotation showed
+# the SBIN replacement buy cap-skipped after all 3 full-exit sells
+# filled, leaving ~Rs 10,436 idle cash in 7 holdings), defer the
+# paired full-exit sell to the next
 # trading day too and queue the whole rotation. Risk-gate-forced
 # sells (stop-loss/kill-switch/vol veto/cap breach) NEVER defer.
 # Capped so a stale target cannot defer forever (e.g. a quality
@@ -433,9 +437,9 @@ class DemoBroker(BrokerAdapter):
         risk-gate-forced trades are exempt from size/band/cap rules.
         Paired-rotation deferral: a blocked replacement new buy
         (expiry / fundamentals with no passing replacement / circuit
-        / cooldown) defers its paired full-exit sell to the next
-        trading day and queues the whole rotation; risk-forced
-        sells never defer. Skipped/blocked/deferred trades are
+        / cooldown / daily turnover cap) defers its paired full-exit
+        sell to the next trading day and queues the whole rotation;
+        risk-forced sells never defer. Skipped/blocked/deferred trades are
         counted in last_execution_report and logged to activity.
         """
         trade_date = _parse_date(trade_date) if trade_date else \
@@ -626,6 +630,54 @@ class DemoBroker(BrokerAdapter):
                                       -c["drift"]))
             buys.sort(key=lambda c: (not c["new_position"], -c["drift"]))
 
+            # Turnover-cap pre-check (2026-12-29): the cap is only
+            # applied in the execution loop below, after full-exit
+            # sells have already filled, so a cap-skipped replacement
+            # new buy left idle cash with no paired deferral (Wed
+            # 2026-12-30 simulation: SBIN buy cap-skipped, ~Rs 10,436
+            # idle, 7 holdings). Simulate the candidate sequence
+            # first; a new buy the cap would block is deferred with
+            # its paired sell via the paired-rotation rule below
+            # instead of half-executing the rotation.
+            if (PAIRED_ROTATION_DEFERRAL and not hard_mtm
+                    and not mtm_only and not deploying):
+                sim_gross = gross_today
+                sim_cash = self.state["cash"]
+                cap_blocked_new = []
+                for cand in sells + buys:
+                    exempt = (cand["forced"] or cand["full_exit"]
+                              or deploying)
+                    value = cand["value"]
+                    if cand["side"] == "BUY":
+                        affordable = sim_cash / (
+                            1 + buy_cost_fraction(self.cost_model))
+                        if affordable < min_trade and not cand["forced"]:
+                            continue
+                        value = min(value, affordable)
+                    if not exempt and sim_gross + value > cap_gross:
+                        if cand["side"] == "BUY" and \
+                                cand.get("new_position"):
+                            cap_blocked_new.append(cand)
+                        continue
+                    sim_gross += value
+                    if cand["side"] == "SELL":
+                        sim_cash += value
+                    else:
+                        sim_cash -= value * (
+                            1 + buy_cost_fraction(self.cost_model))
+                for cand in cap_blocked_new:
+                    buys.remove(cand)
+                    skipped["turnover_cap"] += 1
+                    blocked.append(
+                        f"BUY {cand['ticker']} deferred: daily "
+                        f"turnover cap ({DAILY_TURNOVER_CAP:.0%} "
+                        "one-way) would block this replacement buy "
+                        "after its paired sell filled")
+                    blocked_new_buys.append({
+                        "ticker": cand["ticker"],
+                        "value": cand["value"],
+                        "reason": "daily turnover cap"})
+
             # Paired-rotation deferral: each blocked replacement new
             # buy defers one paired non-forced full-exit sell (largest
             # first) to the next trading day; the whole rotation is
@@ -801,7 +853,8 @@ class DemoBroker(BrokerAdapter):
                 "paired_rotation_deferral":
                     "blocked replacement new buy (expiry / "
                     "fundamentals no passing replacement / circuit / "
-                    "cooldown) defers paired full-exit sell to next "
+                    "cooldown / turnover cap) defers paired full-exit "
+                    "sell to next "
                     "trading day, whole rotation queued; "
                     "risk-forced sells never defer; max "
                     f"{MAX_ROTATION_DEFERRALS} deferrals",

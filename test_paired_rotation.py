@@ -177,6 +177,68 @@ def main() -> dict:
             "2026-12-31"
         RESULTS["fundamentals_block"] = "paired sell deferred to 2026-12-31"
 
+        # 7. Turnover-cap block (2026-12-29): queued Wed rotation
+        #    exits ASIANPAINT/HINDUNILVR/KOTAKBANK, buys
+        #    ULTRACEMCO/TITAN/SBIN. Before the fix the SBIN buy was
+        #    cap-skipped after all 3 sells filled (~Rs 10,436 idle
+        #    cash, 7 holdings). After: SBIN buy + paired ASIANPAINT
+        #    sell defer together, other legs execute, 8 holdings,
+        #    no idle cash.
+        b = seeded(tmp, "turnover.json")
+        prices29 = {
+            "ASIANPAINT.NS": 2447.1, "BHARTIARTL.NS": 1944.9,
+            "HINDUNILVR.NS": 2144.2, "KOTAKBANK.NS": 515.55,
+            "LT.NS": 4183.0, "MARUTI.NS": 12934.0,
+            "NESTLEIND.NS": 1284.3, "RELIANCE.NS": 1217.0,
+            "ULTRACEMCO.NS": 11658.0, "TITAN.NS": 4759.0,
+            "SBIN.NS": 1084.0,
+        }
+        target29 = {
+            "RELIANCE.NS": 0.13765704866130768,
+            "ULTRACEMCO.NS": 0.10537237015319693,
+            "NESTLEIND.NS": 0.14072597939892237,
+            "BHARTIARTL.NS": 0.12128958721169296,
+            "LT.NS": 0.1466417124511823,
+            "MARUTI.NS": 0.1610859376307396,
+            "TITAN.NS": 0.0996135219493161,
+            "SBIN.NS": 0.087613842543642,
+        }
+        b.state["last_prices"] = dict(prices29)
+        b.state["pending_rebalance"] = None
+        b.queue_rebalance(dict(target29), {}, "2026-12-29",
+                          "queued 3-name rotation")
+        orders = b.execute_pending(prices29, "2026-12-30",
+                                   trade_datetime=WED)
+        filled = [(o["side"], o["ticker"]) for o in orders
+                  if o["status"] == "FILLED"]
+        assert ("BUY", "SBIN.NS") not in filled, filled
+        assert ("SELL", "ASIANPAINT.NS") not in filled, filled
+        assert ("SELL", "HINDUNILVR.NS") in filled, filled
+        assert ("SELL", "KOTAKBANK.NS") in filled, filled
+        assert ("BUY", "ULTRACEMCO.NS") in filled, filled
+        assert ("BUY", "TITAN.NS") in filled, filled
+        assert len(b.state["positions"]) == 8, b.state["positions"]
+        assert "ASIANPAINT.NS" in b.state["positions"]
+        assert "SBIN.NS" not in b.state["positions"]
+        assert b.state["cash"] < 500, b.state["cash"]
+        rep = b.last_execution_report
+        assert rep["skipped"]["turnover_cap"] >= 1, rep
+        assert rep["skipped"]["paired_rotation_deferred"] == 1, rep
+        assert rep["deferred_rotations"][0]["sell_ticker"] == \
+            "ASIANPAINT.NS"
+        assert rep["deferred_rotations"][0]["buy_ticker"] == "SBIN.NS"
+        assert rep["deferred_rotations"][0]["buy_block_reason"] == \
+            "daily turnover cap"
+        pending = b.state["pending_rebalance"]
+        assert pending["execute_on_or_after"] == "2026-12-31"
+        assert pending["deferred_rotation"] is True
+        RESULTS["turnover_cap_block"] = {
+            "orders": filled,
+            "cash_inr": round(b.state["cash"], 2),
+            "holdings": len(b.state["positions"]),
+            "deferred": rep["deferred_rotations"],
+        }
+
     RESULTS["all_passed"] = True
     return RESULTS
 
