@@ -98,6 +98,59 @@ def latest_signals(genome: dict | None = None) -> dict:
     }
 
 
+def queue_fresh_signal(broker: DemoBroker, weights: dict, vols: dict,
+                       signal_date, trade_date, reason: str,
+                       blocked_replacement_buys: list | None = None,
+                       executed_signal_date=None) -> dict | None:
+    """Queue today's fresh signal for the next trading day.
+
+    Bug found 2026-12-29 (preflight, before the expiry tick): when a
+    queued T+1 target executed, agent_tick returned without queueing
+    that day's fresh signal at all. The fresh signal was silently
+    dropped, the next tick executed a two-trading-day-old target
+    (or a deferred rotation), and that day's signal was dropped too
+    — the daily pipeline rebalanced on stale targets every other
+    day. A fresher signal also supersedes a paired-rotation deferral
+    queued during today's execution: it already contains today's
+    information, so executing the stale deferred target tomorrow
+    instead would trade on older data for no benefit.
+    """
+    from datetime import date as _date
+    def _d(v):
+        return v if isinstance(v, _date) else _date.fromisoformat(str(v)[:10])
+    signal_date, trade_date = _d(signal_date), _d(trade_date)
+    if executed_signal_date is not None and \
+            signal_date <= _d(executed_signal_date):
+        return None  # same/older signal already executed today
+    pending = broker.state.get("pending_rebalance")
+    if pending and _d(pending["signal_date"]) >= signal_date:
+        return None  # an equally fresh target is already queued
+    # Earliest execution: T+1 from the signal, and never today if a
+    # rebalance already ran today (one rebalance per trading day).
+    earliest = max(next_trading_day(signal_date),
+                   next_trading_day(trade_date)
+                   if executed_signal_date is not None
+                   else next_trading_day(signal_date))
+    superseded = None
+    if pending:
+        superseded = {
+            "signal_date": pending["signal_date"],
+            "deferred_rotation": bool(pending.get("deferred_rotation")),
+        }
+        broker._log(
+            f"Fresh signal {signal_date} supersedes queued target "
+            f"from {pending['signal_date']}"
+            + (" (deferred rotation)" if superseded["deferred_rotation"]
+               else "")
+            + f"; executes {earliest} (no look-ahead)")
+    queued = broker.queue_rebalance(
+        weights, vols, signal_date.isoformat(), reason,
+        blocked_replacement_buys=blocked_replacement_buys,
+        execute_on_or_after=earliest.isoformat())
+    queued["superseded"] = superseded
+    return queued
+
+
 def agent_tick(broker: DemoBroker) -> dict:
     """One live demo tick: signals -> target weights -> paper orders."""
     genome = load_genome()
@@ -198,9 +251,19 @@ def agent_tick(broker: DemoBroker) -> dict:
     reason = (f"agent tick, signals as of {sig['as_of']}, "
               f"prices as of {price_as_of or sig['as_of']}")
     # 1) Execute yesterday's queued target first (T+1, no look-ahead).
+    pending_before = broker.state.get("pending_rebalance") or {}
     orders = broker.execute_pending(prices, trade_date,
                                     trade_datetime=trade_dt)
     queued = None
+    if orders is not None:
+        # 2) Queue today's fresh signal for tomorrow. Without this it
+        #    was silently dropped whenever a pending target executed
+        #    (see queue_fresh_signal). It also supersedes any
+        #    paired-rotation deferral queued during step 1.
+        queued = queue_fresh_signal(
+            broker, weights, vols, signal_date, trade_date, reason,
+            blocked_replacement_buys=blocked_replacements,
+            executed_signal_date=pending_before.get("signal_date"))
     if orders is None:
         if trade_date >= next_trading_day(signal_date):
             # Signal is at least one trading day old: trade it now.
