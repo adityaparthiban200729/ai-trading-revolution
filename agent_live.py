@@ -15,7 +15,8 @@ import pandas as pd
 
 from backtest import _predict, _weights
 from broker import DemoBroker
-from market_calendar import IST, is_trading_day, next_trading_day
+from market_calendar import (IST, is_trading_day, market_status,
+                             next_trading_day)
 from data import latest_intraday_prices, load_data
 from evolution import DEFAULT_GENOME
 from features import FEATURE_SETS, build_features
@@ -151,7 +152,44 @@ def queue_fresh_signal(broker: DemoBroker, weights: dict, vols: dict,
     return queued
 
 
-def agent_tick(broker: DemoBroker) -> dict:
+def effective_trade_datetime(price_dt, now=None):
+    """Execution timestamp for session/expiry guards.
+
+    Declared 2026-12-29 (morning-tick preflight): the daily tick
+    moved from ~16:38 to ~09:40 IST so the Tuesday expiry
+    no-new-buys-after-14:00 rule stops blocking every Tuesday.
+    But guards judged on the PRICE timestamp alone would defeat
+    that: at 09:40 Yahoo intraday (~15m delayed) can still show
+    yesterday's last bar, and the daily-price fallback stamps
+    today 15:30 — a future time that re-triggers the expiry block
+    and leaves a due queued rotation unexecuted for another day.
+
+    Rule: when the tick actually runs inside today's session, the
+    execution time is the run time if the price stamp is from an
+    earlier day (stale feed; prices still reported with their real
+    timestamp) or later today (15:30 daily stamp). A fresh
+    in-session price stamp is kept as-is. Outside the session the
+    price stamp still governs, so a post-close run valuing at the
+    15:30 close models a close fill and stale weekend prices
+    never trade.
+    """
+    from datetime import datetime
+    now = now or datetime.now(IST)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=IST)
+    else:
+        now = now.astimezone(IST)
+    if price_dt.tzinfo is None:
+        price_dt = price_dt.replace(tzinfo=IST)
+    else:
+        price_dt = price_dt.astimezone(IST)
+    if market_status(now)["in_session"] and (
+            price_dt.date() < now.date() or price_dt > now):
+        return now
+    return price_dt
+
+
+def agent_tick(broker: DemoBroker, now=None) -> dict:
     """One live demo tick: signals -> target weights -> paper orders."""
     genome = load_genome()
     sig = latest_signals(genome)
@@ -246,6 +284,9 @@ def agent_tick(broker: DemoBroker) -> dict:
         trade_dt = datetime.combine(
             datetime.fromisoformat(str(price_as_of or sig["as_of"])[:10]).date(),
             dtime(15, 30), tzinfo=IST)
+    # Morning tick: a stale/future price stamp must not move the
+    # execution out of today's session (see effective_trade_datetime).
+    trade_dt = effective_trade_datetime(trade_dt, now=now)
     trade_date = trade_dt.date()
     signal_date = datetime.fromisoformat(sig["as_of"][:10]).date()
     reason = (f"agent tick, signals as of {sig['as_of']}, "
@@ -293,6 +334,7 @@ def agent_tick(broker: DemoBroker) -> dict:
         "target_weights": {t: round(w, 4) for t, w in weights.items()},
         "signal_date": sig["as_of"],
         "execution_date": trade_date.isoformat(),
+        "execution_datetime_ist": trade_dt.isoformat(),
         "queued_for_next_trading_day": (
             queued is not None
             or broker.state.get("pending_rebalance") is not None),
