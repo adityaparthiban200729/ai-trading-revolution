@@ -152,6 +152,42 @@ def queue_fresh_signal(broker: DemoBroker, weights: dict, vols: dict,
     return queued
 
 
+def supersede_stale_pending(broker: DemoBroker, signal_date,
+                            trade_date) -> dict | None:
+    """Drop a queued target a fresher, T+1-eligible signal replaces.
+
+    Morning-tick pipeline (declared 2026-12-29): at 09:40 the
+    latest complete daily signal is yesterday's. If a deferred
+    rotation from two days ago is queued and yesterday's fresh
+    signal can already trade today, executing the stale deferred
+    target first would push the fresh signal another day out.
+    The fresh target already contains the newer information (and
+    the deferred rotation if it is still wanted), so it executes
+    today and the stale queue is dropped, logged.
+    """
+    from datetime import date as _date
+    def _d(v):
+        return v if isinstance(v, _date) else _date.fromisoformat(str(v)[:10])
+    signal_date, trade_date = _d(signal_date), _d(trade_date)
+    pending = broker.state.get("pending_rebalance")
+    if not pending:
+        return None
+    if signal_date <= _d(pending["signal_date"]):
+        return None
+    if trade_date < next_trading_day(signal_date):
+        return None  # fresh signal not tradable yet; keep queue
+    broker.state["pending_rebalance"] = None
+    broker._log(
+        f"Fresh signal {signal_date} supersedes queued target from "
+        f"{pending['signal_date']}"
+        + (" (deferred rotation)" if pending.get("deferred_rotation")
+           else "")
+        + f"; executes {trade_date} (no look-ahead)")
+    broker._save()
+    return {"signal_date": pending["signal_date"],
+            "deferred_rotation": bool(pending.get("deferred_rotation"))}
+
+
 def effective_trade_datetime(price_dt, now=None):
     """Execution timestamp for session/expiry guards.
 
@@ -291,6 +327,9 @@ def agent_tick(broker: DemoBroker, now=None) -> dict:
     signal_date = datetime.fromisoformat(sig["as_of"][:10]).date()
     reason = (f"agent tick, signals as of {sig['as_of']}, "
               f"prices as of {price_as_of or sig['as_of']}")
+    # 0) A fresher T+1-eligible signal supersedes a stale queued
+    #    target (morning pipeline; see supersede_stale_pending).
+    supersede_stale_pending(broker, signal_date, trade_date)
     # 1) Execute yesterday's queued target first (T+1, no look-ahead).
     pending_before = broker.state.get("pending_rebalance") or {}
     orders = broker.execute_pending(prices, trade_date,

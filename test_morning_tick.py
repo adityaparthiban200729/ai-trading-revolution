@@ -13,7 +13,7 @@ import os
 import shutil
 from datetime import datetime
 
-from agent_live import effective_trade_datetime
+from agent_live import effective_trade_datetime, supersede_stale_pending
 from broker import DemoBroker
 from market_calendar import IST, market_status
 
@@ -108,6 +108,25 @@ def main():
     assert any(o["side"] == "BUY" and o["ticker"] == "ULTRACEMCO.NS"
                for o in orders), orders
     print("tue expiry 09:40 buy ok")
+
+    # 4) Thu morning: Wed fresh signal supersedes Tue deferred
+    #    rotation queued Wed, executes Thu (not Fri).
+    shutil.copyfile(REAL, COPY)
+    broker = DemoBroker(state_file=COPY)
+    prices = dict(broker.state["last_prices"])
+    broker.execute_pending(prices, dt(2026, 12, 30, 9, 40).date(),
+                           trade_datetime=dt(2026, 12, 30, 9, 40))
+    assert broker.state["pending_rebalance"]["deferred_rotation"]
+    # Wed signal not tradable Wed: queue kept.
+    assert supersede_stale_pending(broker, "2026-12-30",
+                                   "2026-12-30") is None
+    assert broker.state["pending_rebalance"] is not None
+    # Thu 09:40: Wed signal is T+1-eligible, stale queue dropped.
+    dropped = supersede_stale_pending(broker, "2026-12-30",
+                                      "2026-12-31")
+    assert dropped and dropped["signal_date"] == "2026-12-29", dropped
+    assert broker.state["pending_rebalance"] is None
+    print("thu fresh-signal supersede ok")
 
     assert hashlib.md5(open(REAL, "rb").read()).hexdigest() == real_hash
     print("real demo_account.json untouched:", real_hash)
