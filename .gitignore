@@ -6,3 +6,6 @@ data_cache.csv
 agent_memory.json
 demo_account.json
 *.zip
+news_log.jsonl
+fundamentals_cache.json
+charts/

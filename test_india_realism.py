@@ -82,7 +82,9 @@ def main() -> dict:
                                             "avg_price": 1000.0}})
         of = bf.place_order("RELIANCE.NS", "SELL", 100, 1000.0,
                             trade_date="2026-12-28")
-        assert of["cost_inr"] == 150.0 and of["cost_breakdown"]["model"] == "flat15"
+        # fill at quote-5bps (realistic fills): 15bps of Rs 99,950
+        assert of["price"] == 999.50
+        assert of["cost_inr"] == 149.93 and of["cost_breakdown"]["model"] == "flat15"
         RESULTS["flat15_sell_1L_inr"] = of["cost_inr"]
 
         # 5. Holiday tick = mark-to-market only, zero orders.
@@ -154,8 +156,12 @@ def main() -> dict:
             trade_date="2026-12-28",
             trade_datetime=datetime(2026, 12, 28, 10, 0, tzinfo=IST))
         filled = [o for o in orders if o["status"] == "FILLED"]
-        assert filled and filled[0]["slippage_bps"] == 10.0
-        assert filled[0]["price"] == round(1600 * 1.001, 2)
+        # 10bps gap + 5bps declared spread (realistic fills 2026-12-30)
+        assert filled and filled[0]["gap_slippage_bps"] == 10.0
+        assert filled[0]["spread_bps"] == 5.0
+        assert filled[0]["slippage_bps"] == 15.0
+        assert filled[0]["quote_price"] == 1600.0
+        assert filled[0]["price"] == round(1600 * 1.0015, 2)
         RESULTS["gap_slippage_fill_price"] = filled[0]["price"]
 
         # 9. No look-ahead: same-day signal blocked; queued target

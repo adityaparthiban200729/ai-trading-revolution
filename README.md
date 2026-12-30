@@ -165,6 +165,54 @@ fundamentals entering, not an active signal. Bank D/E and a few
 promoter holdings (ITC/L&T have no promoter) parse as missing and
 score neutrally. Tests: `.venv/bin/python test_fundamentals.py`.
 
+### Upgrades (added 2026-12-30, Aditya delegated "do things which you like")
+
+Both are live-demo only; the v4 model, backtest and OOS are untouched
+and nothing was tuned on results. Agent is still v4, not v5.
+
+**1. News sentiment collection — collection only, NOT traded.**
+No free point-in-time news archive exists for NSE 2019–2025, so
+backfilling headlines would be look-ahead. `news_sentiment.py`
+instead collects from today forward: each tick (guarded try/except,
+never crashes the tick; `NEWS_COLLECTION=0` disables) fetches
+yfinance headlines for the 20 universe stocks and appends new ones
+(dedupe on ticker+url/title) to `news_log.jsonl` with ticker, title,
+source/publisher, url, `published_at` (as Yahoo reports it),
+`collected_at` (IST — when we honestly knew it), and a simple
+declared frozen lexicon score in [−1, 1] ((pos−neg)/(pos+neg) over
+matched words). `daily_aggregate()` gives per-ticker count + mean
+score by collected date. Seeded 2026-12-30 10:20 IST: **164
+headlines, 19/20 tickers** (ITC returned none; some published dates
+are days old — the collected_at stamp is the honest one). By the
+Feb 2027 review there will be ~5 weeks of genuine point-in-time
+data to validate a sentiment feature on, instead of guessing.
+Sentiment does not affect signals, weights, or orders.
+
+**2. Realistic paper fills — spread drag.**
+Orders previously filled exactly at the quote, flattering the demo.
+Declared model in `broker.py`: **BUY fills at quote +5 bps, SELL at
+quote −5 bps** (liquid NIFTY names, half-spread + impact at our
+size), on top of the existing >5% gap slippage (10 bps). Quantity
+is decided at the quote; every order logs `quote_price`, fill
+`price`, `spread_bps`, `gap_slippage_bps`, total `slippage_bps`
+and `slippage_cost_inr`. No partial fills — a ~₹10k order is far
+below 2% of any universe name's daily volume, so partials would be
+theatre. `REALISTIC_FILLS=0` disables the spread (gap slippage
+stays). Replay of Wed 2026-12-30's 5 orders on a copy: gross
+₹44,779, spread drag **₹22.38** (e.g. UltraTech quote ₹11,820 →
+fill ₹11,825.91). Small per day, honest in aggregate — exactly the
+cost a real market order pays that the demo was hiding.
+
+Tests (copy accounts/temp files only, real demo hash unchanged):
+`.venv/bin/python test_upgrades.py` (lexicon, dedupe, aggregate,
+disabled flags, buy 1000→1000.50 / sell 1000→999.50);
+`test_india_realism.py` updated for 10+5 bps gap fills (1600 →
+1602.40) and flat15 cost on the fill value. Note:
+`test_morning_tick.py` section 2 is state-dependent — it simulates
+Wed 09:40 on a copy of the live demo, so after Wed's real tick
+executed it no longer applies (fails identically with
+`REALISTIC_FILLS=0`; pre-existing, not caused by these upgrades).
+
 **Broker adapter:** `broker.py` defines a `BrokerAdapter` interface.
 `DemoBroker` is implemented (demo money). `ZerodhaKiteAdapter` is a
 **hard-blocked stub** — not connected, no credentials, raises if used.

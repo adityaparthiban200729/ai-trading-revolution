@@ -365,7 +365,21 @@ def agent_tick(broker: DemoBroker, now=None) -> dict:
                 prices, vols, reason=reason + " [MTM, signal queued T+1]",
                 signal_date=sig["as_of"], trade_date=trade_date,
                 trade_datetime=trade_dt)
+    # News sentiment COLLECTION ONLY (declared 2026-12-30): log
+    # point-in-time headlines daily so a future sentiment feature
+    # can be validated honestly. Never used in trading; failure
+    # here must never crash the tick.
+    news_report = {"enabled": os.environ.get("NEWS_COLLECTION") != "0",
+                   "used_in_trading": False}
+    try:
+        from data import TICKERS as _NEWS_TICKERS
+        from news_sentiment import collect_news, daily_aggregate
+        news_report.update(collect_news(_NEWS_TICKERS))
+        news_report["today_aggregate"] = daily_aggregate()
+    except Exception as exc:  # noqa: BLE001 - collection never crashes tick
+        news_report["error"] = f"{type(exc).__name__}: {exc}"
     return {
+        "news_collection": news_report,
         "as_of": sig["as_of"], "data_source": sig["data_source"],
         "price_as_of": price_as_of,
         "price_source": ("yfinance 5m intraday (~15m delayed)"

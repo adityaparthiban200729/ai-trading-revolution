@@ -79,6 +79,25 @@ CIRCUIT_BLOCK_THRESHOLD = 0.10  # >10% move -> sells blocked that tick
 # cash-idle outcome is logged instead of hidden.
 PAIRED_ROTATION_DEFERRAL = True
 MAX_ROTATION_DEFERRALS = 3  # trading days, then sell executes
+#
+# --- Realistic paper fills (declared 2026-12-30, live demo only) ---
+# Until now orders filled exactly at the quoted price, which flatters
+# the demo: a real market order crosses the spread. Declared model:
+# BUY fills at quote +5 bps, SELL at quote -5 bps (liquid NIFTY 50
+# names; half-spread + impact at our tiny size), ON TOP of the
+# existing >5% gap slippage (10 bps). Order quantity is decided at
+# the quote; the fill price is worse, and every order logs
+# quote_price, fill price, spread/gap bps and slippage_cost_inr so
+# the drag is auditable. No partial fills: our order value (~Rs 10k)
+# is far below 2% of any universe name's daily volume, so a partial
+# model would be theatre. Disable with REALISTIC_FILLS=0 (fills at
+# quote, gap slippage still applies). Backtest unchanged (declared
+# 15 bps/side there already covers spread+costs in aggregate).
+SPREAD_BPS = 5.0
+
+
+def _spread_bps() -> float:
+    return 0.0 if os.environ.get("REALISTIC_FILLS") == "0" else SPREAD_BPS
 
 
 def _business_days_between(start: date, end: date) -> int:
@@ -284,9 +303,22 @@ class DemoBroker(BrokerAdapter):
 
     def _fill(self, ticker, side, quantity, price, reason,
               trade_date=None, slippage_bps: float = 0.0) -> dict:
+        """Fill at a realistic price vs the quote (`price`).
+
+        Declared 2026-12-30: fill = quote +/- (spread 5 bps + any
+        gap slippage passed in), adverse by side. Quantity was
+        decided at the quote, so buys cost slightly more and sells
+        realise slightly less than quoted — the honest drag a real
+        market order pays. Quote and fill both logged per order."""
         trade_date = _parse_date(trade_date) if trade_date else \
             datetime.now(IST).date()
-        eq = self.equity({**self.state["last_prices"], ticker: price})
+        quote_price = price
+        spread_bps = _spread_bps()
+        total_bps = spread_bps + slippage_bps
+        price = quote_price * (1 + total_bps / 1e4 if side == "BUY"
+                               else 1 - total_bps / 1e4)
+        eq = self.equity({**self.state["last_prices"],
+                          ticker: quote_price})
         pos = self.state["positions"].get(ticker, {"qty": 0.0,
                                                     "avg_price": price})
         if side == "BUY":
@@ -341,25 +373,38 @@ class DemoBroker(BrokerAdapter):
                     "qty": remaining, "avg_price": pos["avg_price"]}
         order = self._record(ticker, side, quantity, price, "FILLED",
                              reason, cost_breakdown=breakdown,
-                             slippage_bps=slippage_bps)
+                             slippage_bps=total_bps,
+                             quote_price=quote_price,
+                             spread_bps=spread_bps,
+                             gap_slippage_bps=slippage_bps)
         self._log(f"{side} {quantity:.2f} {ticker} @ Rs {price:,.2f} "
-                  f"({reason})")
+                  f"(quote Rs {quote_price:,.2f}, {total_bps:.0f}bps "
+                  f"fill drag; {reason})")
         self._save()
         return order
 
     def _record(self, ticker, side, quantity, price, status, reason,
-                cost_breakdown=None, slippage_bps: float = 0.0):
+                cost_breakdown=None, slippage_bps: float = 0.0,
+                quote_price=None, spread_bps: float = 0.0,
+                gap_slippage_bps: float = 0.0):
         if cost_breakdown is None:
             cost_breakdown = {"model": self.cost_model, "total": 0.0}
+        quote = quote_price if quote_price is not None else price
         order = {
             "id": len(self.state["orders"]) + 1,
             "ts": datetime.now(timezone.utc).isoformat(),
             "ticker": ticker, "side": side,
             "quantity": round(quantity, 4), "price": round(price, 2),
+            "quote_price": round(quote, 2),
             "value_inr": round(quantity * price, 2),
             "cost_inr": round(cost_breakdown["total"], 2),
             "cost_breakdown": cost_breakdown,
             "slippage_bps": slippage_bps,
+            "spread_bps": spread_bps,
+            "gap_slippage_bps": gap_slippage_bps,
+            "slippage_cost_inr": round(
+                quantity * abs(price - quote), 2)
+            if status == "FILLED" else 0.0,
             "status": status, "reason": reason, "mode": "DEMO",
         }
         self.state["orders"].append(order)
@@ -769,13 +814,12 @@ class DemoBroker(BrokerAdapter):
                     continue
                 pre_qty = self.state["positions"].get(
                     ticker, {"qty": 0.0})["qty"]
-                # Gap slippage: adverse fill after a >5% move.
+                # Gap slippage: adverse fill after a >5% move, on top
+                # of the declared 5bps spread (both applied in _fill
+                # vs the quote; quantity decided at the quote).
                 slip_bps = GAP_SLIPPAGE_BPS if ticker in gap_moves else 0.0
-                fill_price = price * (1 + slip_bps / 1e4
-                                      if cand["side"] == "BUY"
-                                      else 1 - slip_bps / 1e4)
-                order = self._fill(ticker, cand["side"], value / fill_price,
-                                   fill_price, reason,
+                order = self._fill(ticker, cand["side"], value / price,
+                                   price, reason,
                                    trade_date=trade_date,
                                    slippage_bps=slip_bps)
                 orders.append(order)
@@ -886,6 +930,11 @@ class DemoBroker(BrokerAdapter):
                           "no new buys after 14:00 IST on expiry day",
                 "gap_circuit": ">5% since last tick = 10bps adverse "
                                "slippage; >10% = sells blocked that tick",
+                "realistic_fills": (
+                    f"BUY quote+{_spread_bps():.0f}bps, SELL "
+                    f"quote-{_spread_bps():.0f}bps spread, plus gap "
+                    "slippage; quote/fill/slippage_cost_inr logged "
+                    "per order; REALISTIC_FILLS=0 disables spread"),
                 "no_lookahead": "signals dated D execute from next "
                                 "trading day (queued T+1)",
             },
