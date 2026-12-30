@@ -74,11 +74,19 @@ def main() -> dict:
 
         # 2. Wed: the fresh Tue target executes (both legs), and the
         #    Wed signal is queued for Thu instead of being dropped.
-        orders = b.execute_pending(PRICES, "2026-12-30",
-                                   trade_datetime=WED)
+        #    Order reasons stamp the EXECUTION prices (2026-12-30
+        #    mistake review: Wed fills at fresh prices were labelled
+        #    with the queue-time Tue 15:25 price stamp).
+        orders = b.execute_pending(
+            PRICES, "2026-12-30", trade_datetime=WED,
+            price_as_of="2026-12-30 09:40:00+05:30")
         filled = [o for o in orders if o["status"] == "FILLED"]
         assert [(o["side"], o["ticker"]) for o in filled] == [
             ("SELL", "LT.NS"), ("BUY", "ULTRACEMCO.NS")], filled
+        assert all(o["reason"] == (
+            "agent tick, signals as of 2026-12-29, prices as of "
+            "2026-12-30 09:40:00+05:30 [queued T+1 execution]")
+            for o in filled), filled
         queued = queue_fresh_signal(
             b, fresh, {}, "2026-12-30", "2026-12-30", "Wed signal",
             executed_signal_date="2026-12-29")

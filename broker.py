@@ -395,10 +395,18 @@ class DemoBroker(BrokerAdapter):
             return self.state["pending_rebalance"]
 
     def execute_pending(self, prices: dict, trade_date,
-                        trade_datetime=None) -> list[dict] | None:
+                        trade_datetime=None,
+                        price_as_of=None) -> list[dict] | None:
         """Execute queued target if trade_date is a later trading day
         than the signal date (and not before a paired-rotation
-        deferral date); else leave queued and return None."""
+        deferral date); else leave queued and return None.
+
+        Declared 2026-12-30 (daily mistake review): orders fill at
+        the execution day's prices, so the order reason must stamp
+        those prices (price_as_of), not the queue-time reason — the
+        Wed 09:40 fills at fresh prices were labelled with Tue
+        15:25 prices, a false audit trail. Signal date stays the
+        queued signal's date."""
         pending = self.state.get("pending_rebalance")
         if not pending:
             return None
@@ -410,9 +418,15 @@ class DemoBroker(BrokerAdapter):
         if trade_date < earliest:
             return None
         self.state["pending_rebalance"] = None
+        if price_as_of:
+            reason = (f"agent tick, signals as of "
+                      f"{pending['signal_date']}, prices as of "
+                      f"{price_as_of} [queued T+1 execution]")
+        else:
+            reason = pending["reason"] + " [queued T+1 execution]"
         return self.rebalance_to_weights(
             pending["target_weights"], prices, pending.get("vols", {}),
-            reason=pending["reason"] + " [queued T+1 execution]",
+            reason=reason,
             signal_date=pending["signal_date"], trade_date=trade_date,
             trade_datetime=trade_datetime,
             blocked_replacement_buys=pending.get(

@@ -332,8 +332,9 @@ def agent_tick(broker: DemoBroker, now=None) -> dict:
     supersede_stale_pending(broker, signal_date, trade_date)
     # 1) Execute yesterday's queued target first (T+1, no look-ahead).
     pending_before = broker.state.get("pending_rebalance") or {}
-    orders = broker.execute_pending(prices, trade_date,
-                                    trade_datetime=trade_dt)
+    orders = broker.execute_pending(
+        prices, trade_date, trade_datetime=trade_dt,
+        price_as_of=price_as_of or sig["as_of"])
     queued = None
     if orders is not None:
         # 2) Queue today's fresh signal for tomorrow. Without this it
