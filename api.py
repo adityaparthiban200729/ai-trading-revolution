@@ -183,21 +183,65 @@ def demo_tick():
     return agent_tick(broker)
 
 
-DASHBOARD = """<!doctype html><html><head><meta charset="utf-8">
+# Presentation only: green-black terminal ledger, mono data, flat hairlines,
+# inline SVG icons. Element ids, endpoints and the script below are unchanged.
+DASHBOARD = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AI Trading Revolution — Live Demo</title>
-<style>body{font-family:system-ui;background:#0b1020;color:#e8ecf8;margin:24px}
-.card{background:#151c33;border-radius:12px;padding:16px;margin:12px 0}
-table{width:100%;border-collapse:collapse}td,th{padding:6px;text-align:left}
-.pos{color:#4ade80}.neg{color:#f87171}button{background:#2563eb;color:#fff;
-border:0;border-radius:8px;padding:8px 14px;margin-right:8px;cursor:pointer}
-small{color:#94a3b8}</style></head><body>
-<h1>🤖 AI Trading Revolution — Live DEMO</h1>
+<style>
+:root{--bg:#101613;--panel:#171e1a;--line:#2b362f;--ink:#e6ebe4;
+--muted:#9aa79d;--amber:#d9a441;--pos:#5fb878;--neg:#e06c5a;
+--mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+--sans:"Avenir Next",Avenir,"Segoe UI",system-ui,sans-serif}
+*{box-sizing:border-box}
+body{font-family:var(--sans);background:var(--bg);color:var(--ink);
+margin:0 auto;max-width:1080px;padding:32px 24px 56px;line-height:1.5}
+header{border-top:4px solid var(--amber);padding-top:20px;margin-bottom:20px}
+h1{font-family:var(--mono);font-size:clamp(22px,4vw,32px);font-weight:700;
+letter-spacing:-.5px;margin:0 0 6px}
+h3{font-family:var(--mono);font-size:15px;font-weight:700;margin:0 0 12px}
+small{color:var(--muted)}
+header p{margin:0}
+.controls{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 24px}
+button{display:inline-flex;align-items:center;gap:7px;background:transparent;
+color:var(--ink);border:1px solid var(--line);border-radius:4px;
+padding:8px 14px;font:inherit;font-size:14.5px;font-weight:600;cursor:pointer}
+button svg{flex:0 0 auto}
+button:hover{border-color:var(--amber);color:var(--amber)}
+button:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
+button.primary{background:var(--amber);border-color:var(--amber);color:#1a1405}
+button.primary:hover{background:#c2912f;color:#1a1405}
+button.danger{color:var(--neg)}
+button.danger:hover{border-color:var(--neg);color:var(--neg)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:4px;
+padding:20px 24px;margin:0 0 16px;overflow-x:auto}
+#account{border-left:4px solid var(--amber);font-family:var(--mono);
+font-size:14.5px}
+#account h3{font-size:20px;margin-bottom:6px}
+table{width:100%;border-collapse:collapse;font-family:var(--mono);
+font-size:13.5px;font-variant-numeric:tabular-nums;white-space:nowrap}
+th{color:var(--muted);font-weight:600;text-align:left;
+padding:6px 16px 8px 0;border-bottom:1px solid var(--line)}
+td{padding:7px 16px 7px 0;border-bottom:1px solid #212a24;text-align:left}
+tr:last-child td{border-bottom:0}
+.pos{color:var(--pos)}.neg{color:var(--neg)}
+#activity{font-size:14px}
+#activity div{padding:5px 0;border-bottom:1px solid #212a24}
+#activity div:last-child{border-bottom:0}
+#activity small{font-family:var(--mono);font-size:12.5px;margin-right:8px}
+@media(max-width:640px){body{padding:24px 16px 40px}.card{padding:16px}}
+</style></head><body>
+<header>
+<h1>AI Trading Revolution — Live DEMO</h1>
 <p><small>Demo money only (₹1,00,000 paper). No real broker, no real orders.
 Auto-refreshes every 10s.</small></p>
-<button onclick="post('/demo/start')">▶ Start</button>
-<button onclick="post('/demo/tick')">⚡ Agent tick</button>
-<button onclick="post('/demo/stop')">⏸ Stop</button>
-<button onclick="if(confirm('Reset demo account?'))post('/demo/reset')">↺ Reset</button>
+</header>
+<div class="controls">
+<button class="primary" onclick="post('/demo/start')"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 4l14 8-14 8z"/></svg>Start</button>
+<button onclick="post('/demo/tick')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M13 2L4 14h6l-1 8 9-12h-6l1-8z"/></svg>Agent tick</button>
+<button onclick="post('/demo/stop')"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 4h4v16H6zM14 4h4v16h-4z"/></svg>Stop</button>
+<button class="danger" onclick="if(confirm('Reset demo account?'))post('/demo/reset')"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>Reset</button>
+</div>
 <div class="card" id="account">Loading…</div>
 <div class="card"><h3>Positions</h3><div id="positions"></div></div>
 <div class="card"><h3>Top signals</h3><div id="signals"></div></div>
